@@ -496,8 +496,10 @@ export fn schedContinueOnStack(cpu_id: usize) callconv(.c) noreturn {
                 }
                 vma.release(as_i);
             }
-            // Close Dekker window: if woken concurrently while still on_cpu, enqueue cleanly now
-            if (task.loadState(prev) == .READY) {
+            // Close Dekker window: if woken concurrently while still on_cpu (or still .RUNNING), enqueue cleanly now
+            const prev_state = task.loadState(prev);
+            if (prev_state == .READY or prev_state == .RUNNING) {
+                if (prev_state == .RUNNING) task.storeState(prev, .READY);
                 enqueueTask(req.prev_idx, prev.last_cpu);
             }
         },

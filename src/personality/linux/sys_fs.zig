@@ -1119,7 +1119,11 @@ fn prepareBlockForWaitReason(cur_task: *task.Task, entry: *const vfs.FdEntry, re
 
 fn blockForWaitReason(cur_task: *task.Task, entry: *const vfs.FdEntry, reason: ops.WaitReason, allow_block: bool) linux.SyscallOutcome {
     return switch (prepareBlockForWaitReason(cur_task, entry, reason, allow_block)) {
-        .block, .retry => .block,
+        .block => .block,
+        .retry => blk: {
+            task.storeState(cur_task, .READY);
+            break :blk .block;
+        },
         .ret => |r| .{ .ret = r },
     };
 }
@@ -1241,7 +1245,12 @@ pub noinline fn readFdToUser(fd: usize, buf_ptr: usize, count: usize, allow_bloc
         if (n == 0) {
             if (total == 0) {
                 if (io_ctx.blocked_reason) |reason| {
-                    return blockForWaitReason(cur_task, entry, reason, allow_block);
+                    io_ctx.blocked_reason = null;
+                    switch (prepareBlockForWaitReason(cur_task, entry, reason, allow_block)) {
+                        .retry => continue,
+                        .block => return .block,
+                        .ret => |r| return .{ .ret = r },
+                    }
                 }
             }
             break;
