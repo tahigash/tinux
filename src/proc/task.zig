@@ -1364,7 +1364,7 @@ pub fn wakeSocketReadWaiters(sock_idx: usize) void {
         defer guard.release();
         for (task_slots.items, 0..) |slot_opt, idx| {
             const t = slot_opt orelse continue;
-            if (t.state == .WAITING_SOCK_READ and t.wait_sock_idx == sock_idx) {
+            if (loadState(t) == .WAITING_SOCK_READ and t.wait_sock_idx == sock_idx) {
                 storeState(t, .READY);
                 if (count < batch.len) {
                     batch[count] = idx;
@@ -1385,7 +1385,7 @@ pub fn wakeSocketAcceptWaiters(sock_idx: usize) void {
         defer guard.release();
         for (task_slots.items, 0..) |slot_opt, idx| {
             const t = slot_opt orelse continue;
-            if (t.state == .WAITING_SOCK_ACCEPT and t.wait_sock_idx == sock_idx) {
+            if (loadState(t) == .WAITING_SOCK_ACCEPT and t.wait_sock_idx == sock_idx) {
                 storeState(t, .READY);
                 if (count < batch.len) {
                     batch[count] = idx;

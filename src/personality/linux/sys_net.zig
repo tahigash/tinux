@@ -156,6 +156,21 @@ noinline fn handleListen(fd: usize) isize {
     return 0;
 }
 
+fn shouldRetryAfterSocketWait(
+    cur_task: *task.Task,
+    wait_state: task.TaskState,
+    sock_idx: usize,
+    ready_mask: u32,
+) bool {
+    cur_task.wait_sock_idx = sock_idx;
+    task.storeState(cur_task, wait_state);
+    if ((socket.pollMask(sock_idx) & ready_mask) != 0) {
+        task.storeState(cur_task, .RUNNING);
+        return true;
+    }
+    return false;
+}
+
 noinline fn handleAccept(num: u64, frame: *SyscallFrame) linux.SyscallOutcome {
     const cur_task = task.currentTask();
     const fd = frame.rdi;
@@ -181,50 +196,52 @@ noinline fn handleAccept(num: u64, frame: *SyscallFrame) linux.SyscallOutcome {
     const child_nonblock = (flags & socket.SOCK_NONBLOCK) != 0;
     const is_cloexec = (flags & socket.SOCK_CLOEXEC) != 0;
 
-    var accepted_opt = socket.popAccept(l_idx);
-    if (accepted_opt == null) {
-        if (socket.sockets[l_idx].tcp_conn_idx) |lconn_idx| {
-            if (tcp.kernelHasPendingAccept(lconn_idx)) {
-                const new_sock = socket.alloc(socket.AF_INET, socket.SOCK_STREAM, child_nonblock) orelse {
-                    return .{ .ret = errno_mod.toReturn(.ENOBUFS) };
-                };
-                if (tcp.kernelPopAccepted(lconn_idx, new_sock)) |info| {
-                    socket.sockets[new_sock].tcp_conn_idx = info.conn_idx;
-                    socket.sockets[new_sock].peer_ip = info.remote_ip;
-                    socket.sockets[new_sock].peer_port = info.remote_port;
-                    socket.sockets[new_sock].bound_port = socket.sockets[l_idx].bound_port;
-                    socket.sockets[new_sock].state = .CONNECTED;
-                    accepted_opt = new_sock;
-                } else {
-                    _ = socket.close(new_sock);
+    while (true) {
+        var accepted_opt = socket.popAccept(l_idx);
+        if (accepted_opt == null) {
+            if (socket.sockets[l_idx].tcp_conn_idx) |lconn_idx| {
+                if (tcp.kernelHasPendingAccept(lconn_idx)) {
+                    const new_sock = socket.alloc(socket.AF_INET, socket.SOCK_STREAM, child_nonblock) orelse {
+                        return .{ .ret = errno_mod.toReturn(.ENOBUFS) };
+                    };
+                    if (tcp.kernelPopAccepted(lconn_idx, new_sock)) |info| {
+                        socket.sockets[new_sock].tcp_conn_idx = info.conn_idx;
+                        socket.sockets[new_sock].peer_ip = info.remote_ip;
+                        socket.sockets[new_sock].peer_port = info.remote_port;
+                        socket.sockets[new_sock].bound_port = socket.sockets[l_idx].bound_port;
+                        socket.sockets[new_sock].state = .CONNECTED;
+                        accepted_opt = new_sock;
+                    } else {
+                        _ = socket.close(new_sock);
+                    }
                 }
             }
         }
-    }
 
-    if (accepted_opt) |conn_idx| {
-        if (vfs.allocFd(&cur_task.fd_table, 0)) |new_fd| {
-            cur_task.fd_table[new_fd] = .{
-                .kind = .SOCKET,
-                .node_idx = conn_idx,
-                .sock_idx = conn_idx,
-                .cloexec = is_cloexec,
-                .flags = if (child_nonblock) vfs.O_NONBLOCK else 0,
-                .ops = &sys_fs.SOCKET_OPS,
-            };
-            socket.sockets[conn_idx].nonblock = child_nonblock;
-            writePeerSockAddr(conn_idx, addr_ptr, addr_len_ptr);
-            return .{ .ret = @intCast(new_fd) };
+        if (accepted_opt) |conn_idx| {
+            if (vfs.allocFd(&cur_task.fd_table, 0)) |new_fd| {
+                cur_task.fd_table[new_fd] = .{
+                    .kind = .SOCKET,
+                    .node_idx = conn_idx,
+                    .sock_idx = conn_idx,
+                    .cloexec = is_cloexec,
+                    .flags = if (child_nonblock) vfs.O_NONBLOCK else 0,
+                    .ops = &sys_fs.SOCKET_OPS,
+                };
+                socket.sockets[conn_idx].nonblock = child_nonblock;
+                writePeerSockAddr(conn_idx, addr_ptr, addr_len_ptr);
+                return .{ .ret = @intCast(new_fd) };
+            }
+            _ = socket.close(conn_idx);
+            return .{ .ret = errno_mod.toReturn(.EMFILE) };
         }
-        _ = socket.close(conn_idx);
-        return .{ .ret = errno_mod.toReturn(.EMFILE) };
+        if (listener_nonblock) {
+            return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+        }
+        if (!shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_ACCEPT, l_idx, linux.EPOLLIN)) {
+            return .block;
+        }
     }
-    if (listener_nonblock) {
-        return .{ .ret = errno_mod.toReturn(.EAGAIN) };
-    }
-    cur_task.state = .WAITING_SOCK_ACCEPT;
-    cur_task.wait_sock_idx = l_idx;
-    return .block;
 }
 
 noinline fn handleConnect(fd: usize, addr_ptr: usize, addr_len: usize) isize {
@@ -484,19 +501,55 @@ noinline fn recvSliceFromSocket(
     var kbuf: [4096]u8 = undefined;
     const chunk = @min(len, kbuf.len);
 
-    if (socket.sockets[s_idx].sock_type == socket.SOCK_DGRAM and socket.sockets[s_idx].proto != 1) {
-        if (virtio_net.isPollingMode()) virtio_net.pollRx();
-        var s = &socket.sockets[s_idx];
-        if (s.dgram_ready) {
-            const n = @min(chunk, s.dgram_len);
-            uaccess.copyToUser(buf_ptr, s.rx_buf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
-            s.dgram_ready = false;
-            s.rx_count = 0;
+    const sock_ready_mask = linux.EPOLLIN | linux.EPOLLHUP | linux.EPOLLERR | linux.EPOLLRDHUP;
+    while (true) {
+        if (socket.sockets[s_idx].sock_type == socket.SOCK_DGRAM and socket.sockets[s_idx].proto != 1) {
+            if (virtio_net.isPollingMode()) virtio_net.pollRx();
+            var s = &socket.sockets[s_idx];
+            if (s.dgram_ready) {
+                const n = @min(chunk, s.dgram_len);
+                uaccess.copyToUser(buf_ptr, s.rx_buf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                s.dgram_ready = false;
+                s.rx_count = 0;
+                if (src_addr_ptr != 0 and addrlen_ptr != 0) {
+                    const sin_out = linux.SockAddrIn{
+                        .sin_family = socket.AF_INET,
+                        .sin_port = std.mem.nativeToBig(u16, s.last_rx_port),
+                        .sin_addr = std.mem.readInt(u32, &s.last_rx_ip, .little),
+                    };
+                    const out_len: u32 = @sizeOf(linux.SockAddrIn);
+                    uaccess.writeStruct(linux.SockAddrIn, src_addr_ptr, &sin_out) catch {};
+                    uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
+                }
+                return .{ .ret = @intCast(n) };
+            }
+            if (s.nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
+                return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+            }
+            if (shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_READ, s_idx, sock_ready_mask)) {
+                continue;
+            }
+            return .block;
+        }
+
+        if (socket.sockets[s_idx].domain == socket.AF_INET and (socket.sockets[s_idx].proto == 1 or socket.sockets[s_idx].sock_type == socket.SOCK_RAW)) {
+            var tries: usize = 0;
+            while (!netstack.hasIcmpReply() and tries < 20) : (tries += 1) {
+                _ = virtio_net.waitForRxActivity(virtio_net.rxSeq(), 5);
+            }
+            var reply_src_ip: [4]u8 = undefined;
+            const n = netstack.getIcmpReply(kbuf[0..chunk], &reply_src_ip) orelse {
+                if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
+                    return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+                }
+                return .{ .ret = errno_mod.toReturn(.ETIMEDOUT) };
+            };
+            uaccess.copyToUser(buf_ptr, kbuf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
             if (src_addr_ptr != 0 and addrlen_ptr != 0) {
                 const sin_out = linux.SockAddrIn{
                     .sin_family = socket.AF_INET,
-                    .sin_port = std.mem.nativeToBig(u16, s.last_rx_port),
-                    .sin_addr = std.mem.readInt(u32, &s.last_rx_ip, .little),
+                    .sin_port = 0,
+                    .sin_addr = std.mem.readInt(u32, &reply_src_ip, .little),
                 };
                 const out_len: u32 = @sizeOf(linux.SockAddrIn);
                 uaccess.writeStruct(linux.SockAddrIn, src_addr_ptr, &sin_out) catch {};
@@ -504,97 +557,66 @@ noinline fn recvSliceFromSocket(
             }
             return .{ .ret = @intCast(n) };
         }
-        if (s.nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
-            return .{ .ret = errno_mod.toReturn(.EAGAIN) };
-        }
-        cur_task.state = .WAITING_SOCK_READ;
-        cur_task.wait_sock_idx = s_idx;
-        return .block;
-    }
 
-    if (socket.sockets[s_idx].domain == socket.AF_INET and (socket.sockets[s_idx].proto == 1 or socket.sockets[s_idx].sock_type == socket.SOCK_RAW)) {
-        var tries: usize = 0;
-        while (!netstack.hasIcmpReply() and tries < 20) : (tries += 1) {
-            _ = virtio_net.waitForRxActivity(virtio_net.rxSeq(), 5);
-        }
-        var reply_src_ip: [4]u8 = undefined;
-        const n = netstack.getIcmpReply(kbuf[0..chunk], &reply_src_ip) orelse {
-            if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
-                return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+        if (socket.sockets[s_idx].tcp_conn_idx) |conn_idx| {
+            var tries: usize = 0;
+            while (true) : (tries += 1) {
+                switch (tcp.kernelRecv(conn_idx, kbuf[0..chunk])) {
+                    .bytes => |n| {
+                        uaccess.copyToUser(buf_ptr, kbuf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                        if (src_addr_ptr != 0 and addrlen_ptr != 0) {
+                            const sin_out = linux.SockAddrIn{
+                                .sin_family = socket.AF_INET,
+                                .sin_port = std.mem.nativeToBig(u16, socket.sockets[s_idx].peer_port),
+                                .sin_addr = std.mem.readInt(u32, &socket.sockets[s_idx].peer_ip, .little),
+                            };
+                            const out_len: u32 = @sizeOf(linux.SockAddrIn);
+                            uaccess.writeStruct(linux.SockAddrIn, src_addr_ptr, &sin_out) catch {};
+                            uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
+                        }
+                        return .{ .ret = @intCast(n) };
+                    },
+                    .eof => return .{ .ret = 0 },
+                    .reset => return .{ .ret = errno_mod.toReturn(.ECONNRESET) },
+                    .would_block => {
+                        if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
+                            return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+                        }
+                        if (tries >= 400) return .{ .ret = errno_mod.toReturn(.ETIMEDOUT) };
+                        _ = virtio_net.waitForRxActivity(virtio_net.rxSeq(), 5);
+                    },
+                }
             }
-            return .{ .ret = errno_mod.toReturn(.ETIMEDOUT) };
-        };
-        uaccess.copyToUser(buf_ptr, kbuf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
-        if (src_addr_ptr != 0 and addrlen_ptr != 0) {
-            const sin_out = linux.SockAddrIn{
-                .sin_family = socket.AF_INET,
-                .sin_port = 0,
-                .sin_addr = std.mem.readInt(u32, &reply_src_ip, .little),
-            };
-            const out_len: u32 = @sizeOf(linux.SockAddrIn);
-            uaccess.writeStruct(linux.SockAddrIn, src_addr_ptr, &sin_out) catch {};
-            uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
         }
-        return .{ .ret = @intCast(n) };
-    }
 
-    if (socket.sockets[s_idx].tcp_conn_idx) |conn_idx| {
-        var tries: usize = 0;
-        while (true) : (tries += 1) {
-            switch (tcp.kernelRecv(conn_idx, kbuf[0..chunk])) {
-                .bytes => |n| {
-                    uaccess.copyToUser(buf_ptr, kbuf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
-                    if (src_addr_ptr != 0 and addrlen_ptr != 0) {
-                        const sin_out = linux.SockAddrIn{
-                            .sin_family = socket.AF_INET,
-                            .sin_port = std.mem.nativeToBig(u16, socket.sockets[s_idx].peer_port),
-                            .sin_addr = std.mem.readInt(u32, &socket.sockets[s_idx].peer_ip, .little),
-                        };
-                        const out_len: u32 = @sizeOf(linux.SockAddrIn);
-                        uaccess.writeStruct(linux.SockAddrIn, src_addr_ptr, &sin_out) catch {};
-                        uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
-                    }
-                    return .{ .ret = @intCast(n) };
-                },
-                .eof => return .{ .ret = 0 },
-                .reset => return .{ .ret = errno_mod.toReturn(.ECONNRESET) },
-                .would_block => {
-                    if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
-                        return .{ .ret = errno_mod.toReturn(.EAGAIN) };
-                    }
-                    if (tries >= 400) return .{ .ret = errno_mod.toReturn(.ETIMEDOUT) };
-                    _ = virtio_net.waitForRxActivity(virtio_net.rxSeq(), 5);
-                },
-            }
+        const r = socket.read(s_idx, kbuf[0..chunk]);
+        switch (r) {
+            .bytes => |n| {
+                uaccess.copyToUser(buf_ptr, kbuf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                if (src_addr_ptr != 0 and addrlen_ptr != 0 and socket.sockets[s_idx].domain == socket.AF_INET) {
+                    const peer_port = if (socket.sockets[s_idx].peer_idx) |p| socket.sockets[p].bound_port else 0;
+                    const sin_out = linux.SockAddrIn{
+                        .sin_family = socket.AF_INET,
+                        .sin_port = std.mem.nativeToBig(u16, peer_port),
+                        .sin_addr = 0x0100007F,
+                    };
+                    const out_len: u32 = @sizeOf(linux.SockAddrIn);
+                    uaccess.writeStruct(linux.SockAddrIn, src_addr_ptr, &sin_out) catch {};
+                    uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
+                }
+                return .{ .ret = @intCast(n) };
+            },
+            .eof => return .{ .ret = 0 },
+            .would_block => {
+                if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
+                    return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+                }
+                if (shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_READ, s_idx, sock_ready_mask)) {
+                    continue;
+                }
+                return .block;
+            },
         }
-    }
-
-    const r = socket.read(s_idx, kbuf[0..chunk]);
-    switch (r) {
-        .bytes => |n| {
-            uaccess.copyToUser(buf_ptr, kbuf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
-            if (src_addr_ptr != 0 and addrlen_ptr != 0 and socket.sockets[s_idx].domain == socket.AF_INET) {
-                const peer_port = if (socket.sockets[s_idx].peer_idx) |p| socket.sockets[p].bound_port else 0;
-                const sin_out = linux.SockAddrIn{
-                    .sin_family = socket.AF_INET,
-                    .sin_port = std.mem.nativeToBig(u16, peer_port),
-                    .sin_addr = 0x0100007F,
-                };
-                const out_len: u32 = @sizeOf(linux.SockAddrIn);
-                uaccess.writeStruct(linux.SockAddrIn, src_addr_ptr, &sin_out) catch {};
-                uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
-            }
-            return .{ .ret = @intCast(n) };
-        },
-        .eof => return .{ .ret = 0 },
-        .would_block => {
-            if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
-                return .{ .ret = errno_mod.toReturn(.EAGAIN) };
-            }
-            cur_task.state = .WAITING_SOCK_READ;
-            cur_task.wait_sock_idx = s_idx;
-            return .block;
-        },
     }
 }
 

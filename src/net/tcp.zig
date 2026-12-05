@@ -982,7 +982,7 @@ pub const TcpStack = struct {
                 c.retrans_deadline = now_ticks + c.rto_ticks;
                 any_work = true;
             }
-            if ((c.state == .ESTABLISHED or c.state == .CLOSE_WAIT) and
+            if ((c.state == .ESTABLISHED or c.state == .CLOSE_WAIT or c.state == .FIN_WAIT_1 or c.state == .LAST_ACK) and
                 c.snd_wnd == 0 and c.tx_len > c.tx_sent_len and !c.retrans_active)
             {
                 if (now_ticks >= c.zwp_deadline) {
@@ -1118,7 +1118,7 @@ pub const TcpStack = struct {
                 }
             }
 
-            if ((c.state == .ESTABLISHED or c.state == .CLOSE_WAIT) and c.tx_len > c.tx_sent_len) {
+            if ((c.state == .ESTABLISHED or c.state == .CLOSE_WAIT or c.state == .FIN_WAIT_1 or c.state == .LAST_ACK) and c.tx_len > c.tx_sent_len) {
                 const eff_wnd: usize = @min(c.snd_wnd, c.cwnd);
                 while (c.tx_len > c.tx_sent_len and c.tx_sent_len < eff_wnd) {
                     const unsent = c.tx_len - c.tx_sent_len;

@@ -429,8 +429,8 @@ pub fn pollMask(idx: usize) u32 {
     if (s.tcp_conn_idx) |conn_idx| {
         const st = tcp.kernelConnStatus(conn_idx);
         var ready: u32 = 0;
-        if (st.rx_len > 0 or st.peer_fin or s.shut_rd) ready |= linux_uapi.EPOLLIN;
-        if (st.peer_fin) ready |= linux_uapi.EPOLLRDHUP | linux_uapi.EPOLLHUP;
+        if (st.rx_len > 0 or st.peer_fin or st.state == .CLOSED or s.shut_rd) ready |= linux_uapi.EPOLLIN;
+        if (st.peer_fin or st.state == .CLOSED) ready |= linux_uapi.EPOLLRDHUP | linux_uapi.EPOLLHUP;
         if (st.reset or st.timed_out) {
             if (s.so_error == 0) {
                 s.so_error = if (st.reset) 104 else 110;

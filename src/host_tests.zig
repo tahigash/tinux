@@ -2633,3 +2633,51 @@ test "task-040 AArch64 DTB, GICv2, timer, VirtIO-MMIO & syscall ABI parity" {
     try std.testing.expect(!hal.aarch64.elf_loader.isAllowedUserVaddr(0x0900_0000));
     try std.testing.expect(!hal.aarch64.elf_loader.isAllowedUserVaddr(0x4020_0000));
 }
+
+test "tcp FIN_WAIT_1 drains queued TX payload before emitting FIN" {
+    var stack = try std.testing.allocator.create(tcp.TcpStack);
+    defer std.testing.allocator.destroy(stack);
+    stack.* = .{};
+
+    const client_ip = [4]u8{ 10, 0, 3, 20 };
+    const server_ip = [4]u8{ 10, 0, 3, 2 };
+    const conn_idx = stack.connect(client_ip, 50000, server_ip, 8080, 1) orelse return error.OutOfMemory;
+
+    var seg: tcp.TcpOutSegment = .{};
+    try std.testing.expect(stack.pollTransmit(1, &seg));
+    const client_iss = stack.conns[conn_idx].iss;
+
+    // Synthesize server SYN+ACK so connection moves to ESTABLISHED
+    var syn_ack: [@sizeOf(tcp.TcpHdr)]u8 = @splat(0);
+    const hdr = @as(*align(1) tcp.TcpHdr, @ptrCast(&syn_ack[0]));
+    hdr.* = .{
+        .src_port = std.mem.nativeToBig(u16, 8080),
+        .dst_port = std.mem.nativeToBig(u16, 50000),
+        .seq_num = std.mem.nativeToBig(u32, 9000),
+        .ack_num = std.mem.nativeToBig(u32, client_iss +% 1),
+        .data_offset_reserved = 5 << 4,
+        .flags = tcp.TCP_FLAG_SYN | tcp.TCP_FLAG_ACK,
+        .window = std.mem.nativeToBig(u16, 16384),
+        .checksum = 0,
+        .urgent_ptr = 0,
+    };
+    hdr.checksum = tcp.tcpChecksum(server_ip, client_ip, &syn_ack);
+    const ev = stack.onSegment(server_ip, client_ip, &syn_ack, 2);
+    try std.testing.expect(ev.established);
+    try std.testing.expect(stack.pollTransmit(2, &seg)); // pure ACK for SYN+ACK
+
+    // Queue payload then call close() (SHUT_WR -> FIN_WAIT_1) BEFORE pollTransmit
+    try std.testing.expectEqual(@as(usize, 5), stack.send(conn_idx, "HELLO", 3));
+    stack.close(conn_idx, 3);
+    try std.testing.expectEqual(tcp.TcpState.FIN_WAIT_1, stack.conns[conn_idx].state);
+
+    // Must transmit queued payload first, then emit FIN
+    try std.testing.expect(stack.pollTransmit(3, &seg));
+    const data_hdr = @as(*align(1) const tcp.TcpHdr, @ptrCast(&seg.data[0]));
+    try std.testing.expect(seg.is_data);
+    try std.testing.expectEqual(@as(u8, 0), data_hdr.flags & tcp.TCP_FLAG_FIN);
+
+    try std.testing.expect(stack.pollTransmit(3, &seg));
+    const fin_hdr = @as(*align(1) const tcp.TcpHdr, @ptrCast(&seg.data[0]));
+    try std.testing.expect((fin_hdr.flags & tcp.TCP_FLAG_FIN) != 0);
+}

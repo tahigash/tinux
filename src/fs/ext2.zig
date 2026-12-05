@@ -453,7 +453,6 @@ pub const Ext2Fs = struct {
         if (g >= self.groups.len) return Errno.EINVAL;
 
         var dead: Ext2Inode = .{};
-        dead.i_dtime = 1;
         try self.writeInode(ino, &dead);
 
         const bm_blk = try self.cache.acquire(self.groups[g].bg_inode_bitmap);

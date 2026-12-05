@@ -1014,8 +1014,18 @@ fn prepareBlockForWaitReason(cur_task: *task.Task, entry: *const vfs.FdEntry, re
             if (!allow_block or (entry.flags & vfs.O_NONBLOCK) != 0 or socket.sockets[s_idx].nonblock) {
                 return .{ .ret = errno_mod.toReturn(.EAGAIN) };
             }
-            cur_task.state = .WAITING_SOCK_READ;
+            if (signal.hasDeliverableSignal(cur_task)) {
+                return .{ .ret = errno_mod.toReturn(.EINTR) };
+            }
             cur_task.wait_sock_idx = s_idx;
+            task.storeState(cur_task, .WAITING_SOCK_READ);
+            if ((socket.pollMask(s_idx) & (linux.EPOLLIN | linux.EPOLLHUP | linux.EPOLLERR | linux.EPOLLRDHUP)) != 0 or
+                signal.hasDeliverableSignal(cur_task))
+            {
+                task.storeState(cur_task, .RUNNING);
+                if (signal.hasDeliverableSignal(cur_task)) return .{ .ret = errno_mod.toReturn(.EINTR) };
+                return .retry;
+            }
             return .block;
         },
         .eventfd_read => {
