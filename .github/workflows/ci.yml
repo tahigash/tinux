@@ -31,12 +31,20 @@ jobs:
         run: |
           python scripts/check_ascii_integrity.py
 
-      - name: Specification Integrity Check (TASK-001..020)
+      - name: HAL Boundary Check
+        run: |
+          python scripts/check_hal_boundary.py
+
+      - name: Syscall Matrix Sync Check
+        run: |
+          python tools/gen_syscall_matrix.py --check
+
+      - name: Specification Integrity Check (TASK-001..040)
         run: |
           bash scripts/check_specs.sh
 
   build:
-    name: Kernel Compilation (Zig 0.13.0)
+    name: Kernel Compilation (Zig 0.17.1)
     needs: guardrails
     runs-on: ubuntu-latest
     steps:
@@ -44,9 +52,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       - name: Build Default Kernel (TASK-006)
         run: |
@@ -64,8 +72,20 @@ jobs:
         run: |
           zig build -Dtask=TASK-020
 
+      - name: Build Phase 2 Full Kernel (TASK-039)
+        run: |
+          zig build -Dtask=TASK-039
+
+      - name: Build AArch64 QEMU virt Kernel (TASK-040)
+        run: |
+          zig build -Darch=aarch64 -Dtask=TASK-040
+
+      - name: Run Host Unit Tests (zig build test)
+        run: |
+          zig build test --summary all
+
   qemu-tests:
-    name: QEMU Automated Verification
+    name: QEMU Verification (Phase 1 x86_64)
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -73,9 +93,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.17.1
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -127,9 +147,138 @@ jobs:
       - name: Verify TASK-020 (SMP Multi-Core APIC INIT-SIPI-SIPI Boot)
         run: bash scripts/verify_qemu.sh TASK-020 15
 
+  qemu-phase2-core:
+    name: QEMU Verification (Phase 2 x86_64 Core)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install QEMU, CPIO and e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio e2fsprogs
+
+      - name: Verify TASK-022 (uaccess & Linux Personality)
+        run: bash scripts/verify_qemu.sh TASK-022 60
+
+      - name: Verify TASK-023 (Dynamic PMM, HHDM, VMA & CoW Fork)
+        run: bash scripts/verify_qemu.sh TASK-023 60
+
+      - name: Verify TASK-024 (VFS Scalability & Polymorphic FileOps)
+        run: bash scripts/verify_qemu.sh TASK-024 60
+
+      - name: Verify TASK-025 (Preemptive Timer & Per-CPU Kernel Stacks)
+        run: bash scripts/verify_qemu.sh TASK-025 60
+
+      - name: Verify TASK-026 (SMP Runqueues & Cross-CPU TLB Shootdown)
+        run: bash scripts/verify_qemu.sh TASK-026 60
+
+      - name: Verify TASK-027 (eventfd, timerfd, signalfd & epoll)
+        run: bash scripts/verify_qemu.sh TASK-027 60
+
+      - name: Verify TASK-028 (Modern VirtIO-PCI 1.0, MSI-X & DMA)
+        run: bash scripts/verify_qemu.sh TASK-028 60
+
+      - name: Verify TASK-029 (Ext2 Read/Write FS & Cold-Reboot Durability)
+        run: bash scripts/verify_qemu.sh TASK-029 60
+
+      - name: Verify TASK-030 (VirtIO-FS / FUSE Host Directory Sharing)
+        run: bash scripts/verify_qemu.sh TASK-030 60
+
+      - name: Verify TASK-031 (Modern VirtIO-Net, IPv4 Routing & DHCPv4)
+        run: bash scripts/verify_qemu.sh TASK-031 60
+
+      - name: Verify TASK-032 (RFC 9293 TCP State Machine & Loss Recovery)
+        run: bash scripts/verify_qemu.sh TASK-032 60
+
+      - name: Verify TASK-033 (Unified BSD Socket API & HTTP/1.1 epoll)
+        run: bash scripts/verify_qemu.sh TASK-033 60
+
+  qemu-phase2-sec-user:
+    name: QEMU Verification (Phase 2 x86_64 Security & Userland)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install QEMU and CPIO
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio
+
+      - name: Verify TASK-034 (WP, NX, SMEP, SMAP & W^X Hardening)
+        run: bash scripts/verify_qemu.sh TASK-034 60
+
+      - name: Verify TASK-035 (Capabilities, Namespaces & Seccomp Domains)
+        run: bash scripts/verify_qemu.sh TASK-035 60
+
+      - name: Verify TASK-036 (io_uring Async I/O, Unwinder & Profiler)
+        run: bash scripts/verify_qemu.sh TASK-036 60
+
+      - name: Verify TASK-037 (PTY Console, ChaCha20 RNG & /sysfs)
+        run: bash scripts/verify_qemu.sh TASK-037 60
+
+      - name: Verify TASK-038 (Unmodified musl C CLI & Dynamic ELF Suite)
+        run: bash scripts/verify_qemu.sh TASK-038 60
+
+      - name: Verify TASK-039 (Architecture HAL Boundary & Parity)
+        run: bash scripts/verify_qemu.sh TASK-039 60
+
+  qemu-aarch64:
+    name: QEMU Verification (AArch64 virt TASK-040)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install QEMU AArch64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm
+
+      - name: Verify TASK-040 (AArch64 QEMU virt 256M)
+        run: bash scripts/verify_qemu.sh TASK-040 60
+
+      - name: Verify TASK-040 (AArch64 QEMU virt 512M DTB)
+        run: TINUX_QEMU_MEM=512M bash scripts/verify_aarch64_qemu.sh 60
+
   ci-gate:
     name: Quality Gate (All Checks Passed)
-    needs: [guardrails, build, qemu-tests]
+    needs: [guardrails, build, qemu-tests, qemu-phase2-core, qemu-phase2-sec-user, qemu-aarch64]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -137,7 +286,10 @@ jobs:
         run: |
           if [ "${{ needs.guardrails.result }}" != "success" ] || \
              [ "${{ needs.build.result }}" != "success" ] || \
-             [ "${{ needs.qemu-tests.result }}" != "success" ]; then
+             [ "${{ needs.qemu-tests.result }}" != "success" ] || \
+             [ "${{ needs.qemu-phase2-core.result }}" != "success" ] || \
+             [ "${{ needs.qemu-phase2-sec-user.result }}" != "success" ] || \
+             [ "${{ needs.qemu-aarch64.result }}" != "success" ]; then
             echo "[ERROR] One or more quality gate jobs failed."
             exit 1
           fi

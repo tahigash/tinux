@@ -1,6 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = @import("../uapi/linux.zig");
+const chacha20 = @import("../crypto/chacha20.zig");
 const pmm = @import("../mm/pmm.zig");
 const vmm = @import("../mm/vmm.zig");
+const vma = @import("../mm/vma.zig");
 
 // ELF Segment Types
 pub const PT_NULL: u32 = 0;
@@ -27,18 +31,33 @@ pub const AT_UID: u64 = 11;
 pub const AT_EUID: u64 = 12;
 pub const AT_GID: u64 = 13;
 pub const AT_EGID: u64 = 14;
+pub const AT_CLKTCK: u64 = 17;
 pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
+pub const AT_EXECFN: u64 = 31;
 
 // Memory Layout Constants & User Space Boundaries (TASK-011: 32 KiB Stack)
-pub const MAIN_PIE_LOAD_BIAS: usize = 0x0040_0000;
+pub const MAIN_PIE_LOAD_BIAS: usize = 0x1100_0000;
 pub const INTERP_LOAD_BIAS: usize = 0x1800_0000;
-pub const FALLBACK_PHDR_VADDR: usize = 0x003F_F000;
+pub const FALLBACK_PHDR_VADDR: usize = 0x10FF_F000;
 
 pub const USER_ADDR_MAX: usize = 0x0000_8000_0000_0000;
-pub const USER_STACK_BOTTOM: usize = 0x0080_0000;
+pub const USER_STACK_LIMIT: usize = vma.USER_STACK_LIMIT; // 0x17F0_0000
+pub const USER_STACK_BOTTOM: usize = 0x17F8_0000;
 pub const USER_STACK_PAGES: usize = 8; // 32 KiB
-pub const USER_STACK_TOP: usize = USER_STACK_BOTTOM + (USER_STACK_PAGES * vmm.PAGE_SIZE); // 0x0080_8000
+pub const USER_STACK_TOP: usize = USER_STACK_BOTTOM + (USER_STACK_PAGES * vmm.PAGE_SIZE); // 0x17F8_8000
+
+const PF_X: u32 = 1 << 0;
+const PF_W: u32 = 1 << 1;
+const PF_R: u32 = 1 << 2;
+
+fn elfFlagsToProt(p_flags: u32) u32 {
+    var prot: u32 = 0;
+    if ((p_flags & PF_R) != 0) prot |= @truncate(linux.PROT_READ);
+    if ((p_flags & PF_W) != 0) prot |= @truncate(linux.PROT_WRITE);
+    if ((p_flags & PF_X) != 0) prot |= @truncate(linux.PROT_EXEC);
+    return if (prot == 0) @truncate(linux.PROT_READ) else prot;
+}
 
 // ELF64 Header (64 bytes)
 pub const Elf64_Ehdr = extern struct {
@@ -162,7 +181,7 @@ pub fn writeToUserVaddr(pml4_phys: usize, dst_vaddr: usize, src: []const u8) boo
         const page_off = curr_vaddr & 0xFFF;
         const to_copy = @min(src.len - i, 4096 - page_off);
         const phys = vmm.translate(pml4_phys, curr_vaddr) orelse return false;
-        const ptr = @as([*]u8, @ptrFromInt(phys));
+        const ptr = @as([*]u8, @ptrFromInt(vmm.physToKernelVirt(phys)));
         @memcpy(ptr[0..to_copy], src[i .. i + to_copy]);
         i += to_copy;
     }
@@ -179,7 +198,7 @@ pub fn loadStaticElf(
     pml4_phys: usize,
     elf_bytes: []const u8,
 ) LoadError!LoadedImage {
-    return loadStaticElfInternal(pml4_phys, elf_bytes, null, null);
+    return loadStaticElfInternal(vma.findByPml4(pml4_phys), pml4_phys, elf_bytes, null, null);
 }
 
 /// Extended loader for multi-argument invocations (forward compatible with dispatch.zig SYS_EXECVE and main.zig)
@@ -189,10 +208,38 @@ pub fn loadStaticElfWithArgs(
     argv: []const []const u8,
     envp: []const []const u8,
 ) LoadError!LoadedImage {
-    return loadStaticElfInternal(pml4_phys, elf_bytes, argv, envp);
+    return loadStaticElfInternal(vma.findByPml4(pml4_phys), pml4_phys, elf_bytes, argv, envp);
+}
+
+pub fn loadStaticElfWithArgsIntoAs(
+    space: *vma.AddressSpace,
+    elf_bytes: []const u8,
+    argv: []const []const u8,
+    envp: []const []const u8,
+) LoadError!LoadedImage {
+    return loadStaticElfInternal(space, space.pml4_phys, elf_bytes, argv, envp);
 }
 
 pub fn mapElfSegments(
+    pml4_phys: usize,
+    elf_bytes: []const u8,
+    pie_load_bias: usize,
+) LoadError!SegmentMapResult {
+    return mapElfSegmentsInternal(vma.findByPml4(pml4_phys), pml4_phys, elf_bytes, pie_load_bias);
+}
+
+fn applySegmentFinalProt(space_opt: ?*vma.AddressSpace, pml4_phys: usize, page_start: usize, page_end: usize) void {
+    const space = space_opt orelse return;
+    var page = page_start;
+    while (page < page_end) : (page += vmm.PAGE_SIZE) {
+        if (space.vmas.findConst(page)) |v| {
+            _ = vmm.updatePageProt(pml4_phys, page, vmm.protToUserPteFlags(v.prot, false));
+        }
+    }
+}
+
+fn mapElfSegmentsInternal(
+    space_opt: ?*vma.AddressSpace,
     pml4_phys: usize,
     elf_bytes: []const u8,
     pie_load_bias: usize,
@@ -239,11 +286,24 @@ pub fn mapElfSegments(
             const seg_page_end = std.mem.alignForward(usize, seg_end, 4096);
             if (seg_page_end > USER_ADDR_MAX) return error.InvalidSegment;
 
+            if (space_opt) |sp| {
+                sp.vmas.insertOrMergeProt(.{
+                    .start = seg_page_start,
+                    .end = seg_page_end,
+                    .prot = elfFlagsToProt(phdr.p_flags),
+                    .flags = .{ .private = true, .anonymous = true },
+                    .kind = .elf_segment,
+                }) catch return error.OutOfMemory;
+            }
+
             var page_vaddr = seg_page_start;
             while (page_vaddr < seg_page_end) : (page_vaddr += 4096) {
                 if (!isUserMapped(pml4_phys, page_vaddr)) {
                     const paddr = pmm.allocZeroedPage() orelse return error.OutOfMemory;
-                    _ = vmm.mapPage(pml4_phys, page_vaddr, paddr, vmm.PTE_PRESENT | vmm.PTE_WRITABLE | vmm.PTE_USER);
+                    if (!vmm.mapPage(pml4_phys, page_vaddr, paddr, vmm.PTE_PRESENT | vmm.PTE_WRITABLE | vmm.PTE_USER)) {
+                        pmm.decRef(paddr);
+                        return error.OutOfMemory;
+                    }
                 }
             }
 
@@ -259,7 +319,7 @@ pub fn mapElfSegments(
                 const bss_start = seg_start + seg_filesz;
                 const partial_len = @min(seg_end - bss_start, 4096 - (bss_start & 0xFFF));
                 if (partial_len > 0) {
-                    const zeros = [_]u8{0} ** 512;
+                    const zeros = @as([512]u8, @splat(0));
                     var off_z: usize = 0;
                     while (off_z < partial_len) {
                         const chunk = @min(partial_len - off_z, zeros.len);
@@ -278,6 +338,15 @@ pub fn mapElfSegments(
         }
     }
 
+    if (space_opt) |sp| {
+        // Apply final non-writable page permissions after all segments and zeroing complete
+        for (sp.vmas.items[0..sp.vmas.count]) |v| {
+            if (v.kind == .elf_segment) {
+                applySegmentFinalProt(sp, pml4_phys, v.start, v.end);
+            }
+        }
+    }
+
     return SegmentMapResult{
         .max_vaddr = max_vaddr,
         .phdr_vaddr = phdr_vaddr,
@@ -286,12 +355,13 @@ pub fn mapElfSegments(
 }
 
 fn loadStaticElfInternal(
+    space_opt: ?*vma.AddressSpace,
     pml4_phys: usize,
     elf_bytes: []const u8,
     custom_argv: ?[]const []const u8,
     custom_envp: ?[]const []const u8,
 ) LoadError!LoadedImage {
-    var main_res = try mapElfSegments(pml4_phys, elf_bytes, MAIN_PIE_LOAD_BIAS);
+    var main_res = try mapElfSegmentsInternal(space_opt, pml4_phys, elf_bytes, MAIN_PIE_LOAD_BIAS);
     const ehdr = @as(*align(1) const Elf64_Ehdr, @ptrCast(elf_bytes.ptr));
 
     // Fallback if program headers were not mapped in any PT_LOAD segment
@@ -300,12 +370,25 @@ fn loadStaticElfInternal(
         const page = main_res.phdr_vaddr & ~@as(usize, 0xFFF);
         if (!isUserMapped(pml4_phys, page)) {
             const paddr = pmm.allocZeroedPage() orelse return error.OutOfMemory;
-            _ = vmm.mapPage(pml4_phys, page, paddr, vmm.PTE_PRESENT | vmm.PTE_WRITABLE | vmm.PTE_USER);
+            if (!vmm.mapPage(pml4_phys, page, paddr, vmm.PTE_PRESENT | vmm.PTE_WRITABLE | vmm.PTE_USER)) {
+                pmm.decRef(paddr);
+                return error.OutOfMemory;
+            }
         }
         const total_ph_size = @as(usize, ehdr.e_phnum) * @as(usize, ehdr.e_phentsize);
         const p_off = @as(usize, @intCast(ehdr.e_phoff));
         if (p_off + total_ph_size <= elf_bytes.len) {
             _ = writeToUserVaddr(pml4_phys, main_res.phdr_vaddr, elf_bytes[p_off .. p_off + total_ph_size]);
+        }
+        _ = vmm.updatePageProt(pml4_phys, page, vmm.protToUserPteFlags(@truncate(linux.PROT_READ), false));
+        if (space_opt) |sp| {
+            sp.vmas.insertOrMergeProt(.{
+                .start = page,
+                .end = page + vmm.PAGE_SIZE,
+                .prot = @truncate(linux.PROT_READ),
+                .flags = .{ .private = true, .anonymous = true },
+                .kind = .elf_segment,
+            }) catch return error.OutOfMemory;
         }
     }
 
@@ -315,38 +398,56 @@ fn loadStaticElfInternal(
     // Check for PT_INTERP
     if (extractInterpPath(elf_bytes)) |interp_path| {
         const vfs = @import("../fs/vfs.zig");
-        const interp_idx = vfs.lookup(interp_path) orelse return error.InterpreterNotFound;
+        const interp_idx = vfs.lookupFollowSymlinks(interp_path, true) catch return error.InterpreterNotFound;
         const interp_node = vfs.getNode(interp_idx);
         const interp_slice = interp_node.slice();
-        const interp_res = try mapElfSegments(pml4_phys, interp_slice, INTERP_LOAD_BIAS);
+        const interp_res = try mapElfSegmentsInternal(space_opt, pml4_phys, interp_slice, INTERP_LOAD_BIAS);
         at_base = INTERP_LOAD_BIAS;
         start_rip = interp_res.entry_rip;
     }
 
-    // Map 32 KiB User Stack (0x0080_0000 .. 0x0080_8000)
+    // Map 32 KiB User Stack (0x17F8_0000 .. 0x17F8_8000) as RW- non-executable
     var stack_page = USER_STACK_BOTTOM;
     while (stack_page < USER_STACK_TOP) : (stack_page += 4096) {
         if (!isUserMapped(pml4_phys, stack_page)) {
             const paddr = pmm.allocZeroedPage() orelse return error.OutOfMemory;
-            _ = vmm.mapPage(pml4_phys, stack_page, paddr, vmm.PTE_PRESENT | vmm.PTE_WRITABLE | vmm.PTE_USER);
+            if (!vmm.mapPage(pml4_phys, stack_page, paddr, vmm.PTE_PRESENT | vmm.PTE_WRITABLE | vmm.PTE_USER | vmm.nxFlag())) {
+                pmm.decRef(paddr);
+                return error.OutOfMemory;
+            }
+        }
+    }
+    if (space_opt) |sp| {
+        sp.vmas.insertOverwrite(.{
+            .start = USER_STACK_BOTTOM,
+            .end = USER_STACK_TOP,
+            .prot = @truncate(linux.PROT_READ | linux.PROT_WRITE),
+            .flags = .{ .private = true, .anonymous = true, .grows_down = true },
+            .kind = .user_stack,
+        }) catch return error.OutOfMemory;
+    }
+
+    var random_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    if (comptime builtin.os.tag == .freestanding) {
+        if (chacha20.isInitialized()) {
+            chacha20.fillBytes(&random_seed);
         }
     }
 
     // Construct System V AMD64 Initial Stack
     const user_rsp: usize = if (custom_argv == null and custom_envp == null) blk: {
         const argv0_str = "/sbin/init\x00";
-        const envp0_str = "PATH=/bin:/usr/bin\x00";
-        const random_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+        const envp0_str = "PATH=/bin:/sbin:/usr/bin:/usr/sbin\x00";
 
-        const argv0_vaddr: usize = 0x0080_7F00;
-        const envp0_vaddr: usize = 0x0080_7F20;
-        const at_random_vaddr: usize = 0x0080_7F40;
+        const argv0_vaddr: usize = USER_STACK_TOP - 0x100;
+        const envp0_vaddr: usize = USER_STACK_TOP - 0xE0;
+        const at_random_vaddr: usize = USER_STACK_TOP - 0xB0;
 
         _ = writeToUserVaddr(pml4_phys, argv0_vaddr, argv0_str);
         _ = writeToUserVaddr(pml4_phys, envp0_vaddr, envp0_str);
         _ = writeToUserVaddr(pml4_phys, at_random_vaddr, &random_seed);
 
-        const rsp_start: usize = 0x0080_7E00;
+        const rsp_start: usize = USER_STACK_TOP - 0x220;
         const stack_slots = [_]u64{
             // argc
             1,
@@ -358,12 +459,14 @@ fn loadStaticElfInternal(
             0, // envp[1] = NULL
             // auxv pairs
             AT_PAGESZ, 4096,
+            AT_CLKTCK, 100,
             AT_PHDR, main_res.phdr_vaddr,
             AT_PHENT, @as(u64, ehdr.e_phentsize),
             AT_PHNUM, @as(u64, ehdr.e_phnum),
             AT_BASE, at_base,
             AT_ENTRY, main_res.entry_rip,
             AT_RANDOM, at_random_vaddr,
+            AT_EXECFN, argv0_vaddr,
             AT_SECURE, 0,
             AT_UID, 0,
             AT_EUID, 0,
@@ -392,9 +495,11 @@ fn loadStaticElfInternal(
         }
 
         // Pass 1 (cont): Write argv strings downwards
-        for (argv) |a| {
+        var argv0_vaddr: usize = 0;
+        for (argv, 0..) |a, idx| {
             if (cur_sp < USER_STACK_BOTTOM + a.len + 1) return error.OutOfMemory;
             cur_sp -= (a.len + 1);
+            if (idx == 0) argv0_vaddr = cur_sp;
             _ = writeToUserVaddr(pml4_phys, cur_sp, a);
             _ = writeToUserVaddr(pml4_phys, cur_sp + a.len, "\x00");
         }
@@ -403,18 +508,19 @@ fn loadStaticElfInternal(
         if (cur_sp < USER_STACK_BOTTOM + 16) return error.OutOfMemory;
         cur_sp -= 16;
         const at_random_vaddr = cur_sp;
-        const random_seed = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
         _ = writeToUserVaddr(pml4_phys, at_random_vaddr, &random_seed);
 
         // Align string & data area to 16-byte boundary
         cur_sp &= ~@as(usize, 0xF);
 
-        // Auxiliary vector definition (13 pairs = 26 u64 words)
+        // Auxiliary vector definition (15 pairs = 30 u64 words)
+        const execfn_vaddr: u64 = if (argv0_vaddr != 0) @intCast(argv0_vaddr) else @intCast(at_random_vaddr);
         const auxv_data = [_]u64{
             AT_PHDR, main_res.phdr_vaddr,
             AT_PHENT, @as(u64, ehdr.e_phentsize),
             AT_PHNUM, @as(u64, ehdr.e_phnum),
             AT_PAGESZ, 4096,
+            AT_CLKTCK, 100,
             AT_BASE, at_base,
             AT_ENTRY, main_res.entry_rip,
             AT_UID, 0,
@@ -423,6 +529,7 @@ fn loadStaticElfInternal(
             AT_EGID, 0,
             AT_SECURE, 0,
             AT_RANDOM, at_random_vaddr,
+            AT_EXECFN, execfn_vaddr,
             AT_NULL, 0,
         };
         const auxv_entries: usize = auxv_data.len;
@@ -460,7 +567,7 @@ fn loadStaticElfInternal(
             std.mem.writeInt(u64, &b, str_vaddr, .little);
             _ = writeToUserVaddr(pml4_phys, envp_sp + idx * 8, &b);
         }
-        var zero_b = [_]u8{0} ** 8;
+        var zero_b = @as([8]u8, @splat(0));
         _ = writeToUserVaddr(pml4_phys, envp_sp + envp.len * 8, &zero_b);
 
         // argv pointer table placement
@@ -490,6 +597,11 @@ fn loadStaticElfInternal(
 
     // 5. Initial Program Break
     const initial_brk = std.mem.alignForward(usize, main_res.max_vaddr, vmm.PAGE_SIZE);
+    if (space_opt) |sp| {
+        sp.brk_start = initial_brk;
+        sp.brk_current = initial_brk;
+        sp.next_mmap_vaddr = vma.DEFAULT_MMAP_BASE;
+    }
 
     return LoadedImage{
         .entry_rip = start_rip,

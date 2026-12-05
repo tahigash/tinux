@@ -5,9 +5,9 @@
 const std = @import("std");
 
 pub export const interp_path = "/lib/ld-musl-x86_64.so.1\x00";
-pub export const abi_note: [32]u8 align(4) linksection(".note.tinux") = [_]u8{0} ** 32;
+pub export const abi_note: [32]u8 align(4) linksection(".note.tinux") = @splat(0);
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ movq %rsp, %rdi
         \\ andq $-16, %rsp
@@ -20,7 +20,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -30,7 +30,7 @@ inline fn sys2(n: usize, a1: usize, a2: usize) isize {
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -41,7 +41,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -53,7 +53,7 @@ inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
           [d] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -67,7 +67,7 @@ inline fn sys6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, 
           [d] "{r10}" (a4),
           [e] "{r8}"  (a5),
           [f] "{r9}"  (a6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -144,8 +144,8 @@ fn fail(code: usize, msg: []const u8) noreturn {
     unreachable;
 }
 
-pub export fn testMain(initial_rsp: [*]const u64) callconv(.C) noreturn {
-    asm volatile ("" : : [p1] "r" (&interp_path), [p2] "r" (&abi_note) : "memory");
+pub export fn testMain(initial_rsp: [*]const u64) callconv(.c) noreturn {
+    asm volatile ("" : : [p1] "r" (&interp_path), [p2] "r" (&abi_note) : .{ .memory = true });
 
     print("\n[CHALLENGER11] START: TASK-011 Dynamic ELF Loader & Auxv Empirical Challenge Suite\n");
 

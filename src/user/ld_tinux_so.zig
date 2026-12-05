@@ -6,7 +6,7 @@ const AT_PHNUM: u64 = 5;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ movq %rsp, %rdi
         \\ andq $-16, %rsp
@@ -19,7 +19,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -30,7 +30,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -42,7 +42,7 @@ inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -56,7 +56,7 @@ inline fn syscall6(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: u
           [a4] "{r10}" (a4),
           [a5] "{r8}"  (a5),
           [a6] "{r9}"  (a6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -69,7 +69,7 @@ fn failExit(code: usize) noreturn {
     unreachable;
 }
 
-export fn ldMain(initial_rsp: [*]const u64) callconv(.C) noreturn {
+export fn ldMain(initial_rsp: [*]const u64) callconv(.c) noreturn {
     // 1. Parse argc, argv, envp, auxv passed by kernel
     const argc = initial_rsp[0];
     var idx: usize = 1 + @as(usize, @intCast(argc)) + 1;
@@ -113,7 +113,7 @@ export fn ldMain(initial_rsp: [*]const u64) callconv(.C) noreturn {
         :
         : [orig_rsp] "r" (initial_rsp),
           [entry] "r" (@as(usize, @intCast(at_entry))),
-        : "memory"
+        : .{ .memory = true }
     );
     unreachable;
 }

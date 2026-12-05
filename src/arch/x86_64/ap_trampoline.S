@@ -38,10 +38,22 @@ ap_trampoline_start:
     /* 5. Load Kernel PML4 physical address from MAILBOX_CR3 (0x8F00) into CR3 */
     movl (MAILBOX_CR3), %eax
     movl %eax, %cr3
-    /* 6. Enable Long Mode (LME = Bit 8) in IA32_EFER MSR (0xC0000080) */
+    /* 6. Enable Long Mode (LME = Bit 8) and NXE (Bit 11 if CPUID 0x80000001 EDX[20]) in IA32_EFER */
+    xorl %esi, %esi
+    movl $0x80000000, %eax
+    cpuid
+    cmpl $0x80000001, %eax
+    jb 1f
+    movl $0x80000001, %eax
+    cpuid
+    testl $0x00100000, %edx
+    jz 1f
+    movl $0x00000800, %esi
+1:
     movl $0xC0000080, %ecx
     rdmsr
     orl  $0x00000100, %eax
+    orl  %esi, %eax
     wrmsr
     /* 7. Enable Paging (PG=Bit 31), Write Protect (WP=Bit 16), FPU/SSE (MP=Bit 1, clear EM=Bit 2) */
     movl %cr0, %eax

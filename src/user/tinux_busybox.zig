@@ -34,19 +34,19 @@ pub const LinuxStat = extern struct {
     st_mtime_nsec: i64 = 0,
     st_ctime: i64 = 0,
     st_ctime_nsec: i64 = 0,
-    __reserved: [3]i64 = [_]i64{0} ** 3,
+    __reserved: [3]i64 = @splat(0),
 };
 
 pub const LinuxUtsname = extern struct {
-    sysname: [65]u8 = [_]u8{0} ** 65,
-    nodename: [65]u8 = [_]u8{0} ** 65,
-    release: [65]u8 = [_]u8{0} ** 65,
-    version: [65]u8 = [_]u8{0} ** 65,
-    machine: [65]u8 = [_]u8{0} ** 65,
-    domainname: [65]u8 = [_]u8{0} ** 65,
+    sysname: [65]u8 = @splat(0),
+    nodename: [65]u8 = @splat(0),
+    release: [65]u8 = @splat(0),
+    version: [65]u8 = @splat(0),
+    machine: [65]u8 = @splat(0),
+    domainname: [65]u8 = @splat(0),
 };
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ movq %rsp, %rdi
         \\ andq $-16, %rsp
@@ -57,27 +57,27 @@ pub export fn _start() callconv(.Naked) noreturn {
 pub fn main() void {}
 
 inline fn sys0(n: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys1(n: usize, a1: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys2(n: usize, a1: usize, a2: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys5(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 fn puts(s: []const u8) void {
@@ -166,7 +166,7 @@ fn cmdGrep(args: []const []const u8) usize {
     }
     var it = std.mem.splitScalar(u8, buf[0..total], '\n');
     while (it.next()) |line| {
-        if (line.len > 0 and std.mem.indexOf(u8, line, pat) != null) {
+        if (line.len > 0 and std.mem.find(u8, line, pat) != null) {
             puts(line);
             puts("\n");
         }
@@ -179,7 +179,7 @@ fn lsMain(args: []const []const u8) usize {
     var long_format: bool = false;
     for (args[1..]) |a| {
         if (std.mem.startsWith(u8, a, "-")) {
-            if (std.mem.indexOfScalar(u8, a, 'l') != null) {
+            if (std.mem.findScalar(u8, a, 'l') != null) {
                 long_format = true;
             }
             continue;
@@ -219,7 +219,7 @@ fn mkdirMain(args: []const []const u8) usize {
     var parents = false;
     for (args[1..]) |arg| {
         if (std.mem.startsWith(u8, arg, "-")) {
-            if (std.mem.indexOfScalar(u8, arg, 'p') != null) {
+            if (std.mem.findScalar(u8, arg, 'p') != null) {
                 parents = true;
             }
             continue;
@@ -257,7 +257,7 @@ fn rmMain(args: []const []const u8) usize {
     var recursive = false;
     for (args[1..]) |arg| {
         if (std.mem.startsWith(u8, arg, "-")) {
-            if (std.mem.indexOfScalar(u8, arg, 'r') != null or std.mem.indexOfScalar(u8, arg, 'R') != null) {
+            if (std.mem.findScalar(u8, arg, 'r') != null or std.mem.findScalar(u8, arg, 'R') != null) {
                 recursive = true;
             }
             continue;
@@ -303,8 +303,8 @@ fn cmdPs() usize {
                     _ = sys1(3, @intCast(sfd));
                     if (sn > 0) {
                         const sline = sbuf[0..@intCast(sn)];
-                        const lp = std.mem.indexOfScalar(u8, sline, '(') orelse 0;
-                        const rp = std.mem.indexOfScalar(u8, sline, ')') orelse 0;
+                        const lp = std.mem.findScalar(u8, sline, '(') orelse 0;
+                        const rp = std.mem.findScalar(u8, sline, ')') orelse 0;
                         if (lp < rp and rp + 2 < sline.len) {
                             const comm = sline[lp + 1 .. rp];
                             const st = sline[rp + 2 .. rp + 3];
@@ -349,7 +349,7 @@ var env_v_len: usize = 0;
 fn spawnExternal(argv_slices: []const []const u8, in_fd: i32, out_fd: i32) isize {
     var path_buf: [256]u8 = undefined;
     var arg_bufs: [8][128]u8 = undefined;
-    var argv_ptrs: [9]usize = [_]usize{0} ** 9;
+    var argv_ptrs: [9]usize = @splat(0);
     const cnt = @min(argv_slices.len, 8);
     for (0..cnt) |i| {
         const p = cstr(argv_slices[i], @ptrCast(&arg_bufs[i]));
@@ -474,7 +474,7 @@ fn runShellLine(raw_line: []const u8) void {
     }
 
     // Handle output redirection: echo "..." > /path/file
-    if (std.mem.indexOf(u8, line, " > ")) |r_idx| {
+    if (std.mem.find(u8, line, " > ")) |r_idx| {
         const left = std.mem.trim(u8, line[0..r_idx], " \t");
         const target_file = std.mem.trim(u8, line[r_idx + 3 ..], " \t");
         var lt: [16][]const u8 = undefined;
@@ -505,8 +505,8 @@ fn runShellLine(raw_line: []const u8) void {
     const cmd = toks[0];
 
     // Assignment lines: VAR=val
-    if (std.mem.indexOfScalar(u8, cmd, '=') != null and !std.mem.eql(u8, cmd, "export")) {
-        if (std.mem.indexOfScalar(u8, cmd, '=')) |eq| {
+    if (std.mem.findScalar(u8, cmd, '=') != null and !std.mem.eql(u8, cmd, "export")) {
+        if (std.mem.findScalar(u8, cmd, '=')) |eq| {
             const k = cmd[0..eq];
             const v = std.mem.trim(u8, cmd[eq + 1 ..], "\"");
             env_k_len = @min(k.len, 64);
@@ -517,7 +517,7 @@ fn runShellLine(raw_line: []const u8) void {
         return;
     }
     if (std.mem.eql(u8, cmd, "export") and ntok >= 2) {
-        if (std.mem.indexOfScalar(u8, toks[1], '=')) |eq| {
+        if (std.mem.findScalar(u8, toks[1], '=')) |eq| {
             const k = toks[1][0..eq];
             const v = std.mem.trim(u8, toks[1][eq + 1 ..], "\"");
             env_k_len = @min(k.len, 64);
@@ -584,11 +584,11 @@ fn runShellLine(raw_line: []const u8) void {
 }
 
 fn appletName(arg0: []const u8) []const u8 {
-    if (std.mem.lastIndexOfScalar(u8, arg0, '/')) |idx| return arg0[idx + 1 ..];
+    if (std.mem.findScalarLast(u8, arg0, '/')) |idx| return arg0[idx + 1 ..];
     return arg0;
 }
 
-export fn bbMain(initial_rsp: [*]const u64) callconv(.C) noreturn {
+export fn bbMain(initial_rsp: [*]const u64) callconv(.c) noreturn {
     const argc: usize = @intCast(initial_rsp[0]);
     var args: [16][]const u8 = undefined;
     const cnt = @min(argc, 16);
@@ -644,12 +644,22 @@ export fn bbMain(initial_rsp: [*]const u64) callconv(.C) noreturn {
         var b_src: [128]u8 = undefined;
         var b_tgt: [128]u8 = undefined;
         var b_fs: [64]u8 = undefined;
+        var fs_type: []const u8 = "tarfs";
+        var i: usize = 1;
+        while (i + 1 < slice.len) : (i += 1) {
+            if (std.mem.eql(u8, slice[i], "-t")) {
+                fs_type = slice[i + 1];
+                break;
+            }
+        }
         const src_arg = slice[slice.len - 2];
         const tgt_arg = slice[slice.len - 1];
-        _ = sys5(165, @intFromPtr(cstr(src_arg, &b_src)), @intFromPtr(cstr(tgt_arg, &b_tgt)), @intFromPtr(cstr("tarfs", &b_fs)), 0, 0);
+        const rc_m = sys5(165, @intFromPtr(cstr(src_arg, &b_src)), @intFromPtr(cstr(tgt_arg, &b_tgt)), @intFromPtr(cstr(fs_type, &b_fs)), 0, 0);
+        if (rc_m < 0) rc = 1;
     } else if (std.mem.eql(u8, app, "umount") and slice.len >= 2) {
         var b_tgt: [128]u8 = undefined;
-        _ = sys2(166, @intFromPtr(cstr(slice[1], &b_tgt)), 0);
+        const rc_u = sys2(166, @intFromPtr(cstr(slice[1], &b_tgt)), 0);
+        if (rc_u < 0) rc = 1;
     } else if (std.mem.eql(u8, app, "sync")) {
         _ = sys0(162);
     } else if (std.mem.eql(u8, app, "blk_rw")) {
@@ -658,7 +668,7 @@ export fn bbMain(initial_rsp: [*]const u64) callconv(.C) noreturn {
             var sbuf: [64]u8 = undefined;
             const n = sys3(0, @intCast(fd), @intFromPtr(&sbuf), 60);
             if (n > 0) {
-                const line_end = std.mem.indexOfScalar(u8, sbuf[0..@intCast(n)], '\n') orelse @as(usize, @intCast(n));
+                const line_end = std.mem.findScalar(u8, sbuf[0..@intCast(n)], '\n') orelse @as(usize, @intCast(n));
                 puts(sbuf[0..line_end]);
                 puts("\n");
             }

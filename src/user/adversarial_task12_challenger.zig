@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call testMain
@@ -15,7 +15,7 @@ inline fn sys0(n: usize) isize {
     return asm volatile ("syscall"
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -24,7 +24,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -34,7 +34,7 @@ inline fn sys2(n: usize, a1: usize, a2: usize) isize {
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -45,7 +45,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -57,7 +57,7 @@ inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
           [d] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -94,7 +94,7 @@ pub const KernelTermios = extern struct {
     c_cflag: u32 = 0,
     c_lflag: u32 = 0,
     c_line: u8 = 0,
-    c_cc: [19]u8 = [_]u8{0} ** 19,
+    c_cc: [19]u8 = @splat(0),
     comptime {
         std.debug.assert(@sizeOf(KernelTermios) == 36);
     }
@@ -137,7 +137,7 @@ fn fail(code: usize, msg: []const u8) noreturn {
     unreachable;
 }
 
-pub export fn testMain() callconv(.C) noreturn {
+pub export fn testMain() callconv(.c) noreturn {
     print("\n[CHALLENGER12] Starting empirical verification suite for TASK-012...\n");
 
     // =========================================================================

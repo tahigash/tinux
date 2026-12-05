@@ -30,7 +30,7 @@ pub const EBADF: isize = -9;
 pub const SECTOR_SIZE: usize = 512;
 pub const DEV_CAPACITY: usize = 1024 * 1024; // 1 MiB
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
@@ -38,23 +38,23 @@ pub export fn _start() callconv(.Naked) noreturn {
 }
 
 inline fn sys0(n: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys1(n: usize, a1: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys2(n: usize, a1: usize, a2: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 fn puts(msg: []const u8) void {
@@ -71,7 +71,7 @@ fn assertOrHalt(cond: bool, msg: []const u8) void {
     }
 }
 
-export fn challengerMain() callconv(.C) noreturn {
+export fn challengerMain() callconv(.c) noreturn {
     puts("[CHALLENGER_M15_2] Starting empirical adversarial suite for TASK-015...\n");
 
     const fd = sys3(SYS_OPEN, @intFromPtr("/dev/vda\x00"), O_RDWR, 0);
@@ -234,10 +234,10 @@ export fn challengerMain() callconv(.C) noreturn {
         puts(part_slice);
 
         // Verify required headers and block count
-        assertOrHalt(std.mem.indexOf(u8, part_slice, "major minor  #blocks  name") != null, "Header missing in /proc/partitions");
-        assertOrHalt(std.mem.indexOf(u8, part_slice, "254") != null, "Major 254 missing in /proc/partitions");
-        assertOrHalt(std.mem.indexOf(u8, part_slice, "1024") != null, "Block count 1024 missing in /proc/partitions");
-        assertOrHalt(std.mem.indexOf(u8, part_slice, "vda") != null, "Device name vda missing in /proc/partitions");
+        assertOrHalt(std.mem.find(u8, part_slice, "major minor  #blocks  name") != null, "Header missing in /proc/partitions");
+        assertOrHalt(std.mem.find(u8, part_slice, "254") != null, "Major 254 missing in /proc/partitions");
+        assertOrHalt(std.mem.find(u8, part_slice, "1024") != null, "Block count 1024 missing in /proc/partitions");
+        assertOrHalt(std.mem.find(u8, part_slice, "vda") != null, "Device name vda missing in /proc/partitions");
 
         puts("[CHALLENGE_4] PASS: /proc/partitions formatting verified!\n");
     }

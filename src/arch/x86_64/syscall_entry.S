@@ -2,18 +2,25 @@
 .code64
 .global syscallEntry
 .global enterUserMode
+.global resumeSyscallFrame
 .extern syscallDispatch
-.extern kernel_rsp_scratch
-.extern user_rsp_scratch
+
+/*
+ * CpuLocal (%gs base) offsets (verified by comptime assert in percpu.zig):
+ *   +0  : self_ptr
+ *   +8  : kernel_rsp
+ *   +16 : user_rsp
+ */
 
 .align 16
 syscallEntry:
-    /* Save user RSP and switch to kernel syscall stack */
-    movq %rsp, user_rsp_scratch(%rip)
-    movq kernel_rsp_scratch(%rip), %rsp
+    /* FMASK clears IF on SYSCALL; swap to kernel per-CPU GS before reading kernel stack */
+    swapgs
+    movq %rsp, %gs:16              /* Save user RSP in CpuLocal.user_rsp */
+    movq %gs:8, %rsp               /* Switch to CpuLocal.kernel_rsp */
 
     /* Build 128-byte SyscallFrame (16 x 8 bytes -> 16-byte aligned) */
-    pushq user_rsp_scratch(%rip)   /* offset 120: user_rsp */
+    pushq %gs:16                   /* offset 120: user_rsp */
     pushq %rcx                     /* offset 112: user_rip */
     pushq %r11                     /* offset 104: user_rflags */
     pushq %rax                     /* offset 96:  rax (syscall number / return value) */
@@ -31,10 +38,12 @@ syscallEntry:
     pushq %r15                     /* offset 0:   r15 */
 
     movq %rsp, %rdi
+    cld
     call syscallDispatch
 
     /* Switch RSP to returned *SyscallFrame (enables context switching & rt_sigreturn) */
     movq %rax, %rsp
+    cli
 
     popq %r15
     popq %r14
@@ -51,10 +60,11 @@ syscallEntry:
     popq %rax
     popq %r11                      /* user_rflags -> %r11 */
     popq %rcx                      /* user_rip    -> %rcx */
+    swapgs
     popq %rsp                      /* user_rsp    -> %rsp */
     sysretq
 
-/* fn enterUserMode(entry_rip: usize, user_rsp: usize) callconv(.C) noreturn */
+/* fn enterUserMode(entry_rip: usize, user_rsp: usize) callconv(.c) noreturn */
 .align 16
 enterUserMode:
     cli
@@ -82,4 +92,29 @@ enterUserMode:
     xorq %r13, %r13
     xorq %r14, %r14
     xorq %r15, %r15
+    swapgs
     iretq
+
+/* fn resumeSyscallFrame(frame: *SyscallFrame) callconv(.c) noreturn */
+.align 16
+resumeSyscallFrame:
+    cli
+    movq %rdi, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    popq %r9
+    popq %r8
+    popq %r10
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rax
+    popq %r11                      /* user_rflags -> %r11 */
+    popq %rcx                      /* user_rip    -> %rcx */
+    swapgs
+    popq %rsp                      /* user_rsp    -> %rsp */
+    sysretq

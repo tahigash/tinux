@@ -49,7 +49,7 @@ fn sleepMs(ms: usize) void {
     _ = sys2(35, @intFromPtr(&ts), 0);
 }
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
@@ -61,7 +61,7 @@ inline fn sys1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -71,7 +71,7 @@ inline fn sys2(num: usize, a1: usize, a2: usize) isize {
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -82,7 +82,7 @@ inline fn sys3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -94,7 +94,7 @@ inline fn sys4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -108,7 +108,7 @@ inline fn sys6(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
           [a4] "{r10}" (a4),
           [a5] "{r8}" (a5),
           [a6] "{r9}" (a6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -136,14 +136,14 @@ var waiter_tls: [8]u64 align(16) = .{ 0x5555_6666_7777_8888, 0, 0, 0, 0, 0, 0, 0
 var waiter1_woken: i32 align(4) = 0;
 var waiter2_woken: i32 align(4) = 0;
 
-export fn waiter1Entry() callconv(.C) noreturn {
+export fn waiter1Entry() callconv(.c) noreturn {
     _ = sys4(202, @intFromPtr(&futex_multi_wait), FUTEX_WAIT, 0, 0);
     @atomicStore(i32, &waiter1_woken, 1, .seq_cst);
     _ = sys1(60, 0);
     unreachable;
 }
 
-export fn waiter2Entry() callconv(.C) noreturn {
+export fn waiter2Entry() callconv(.c) noreturn {
     _ = sys4(202, @intFromPtr(&futex_multi_wait), FUTEX_WAIT, 0, 0);
     @atomicStore(i32, &waiter2_woken, 1, .seq_cst);
     _ = sys1(60, 0);
@@ -179,9 +179,9 @@ fn challengeFutex() void {
     const stack1_top = @intFromPtr(&waiter1_stack) + waiter1_stack.len;
     const clone1 = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call waiter1Entry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -191,7 +191,7 @@ fn challengeFutex() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@intFromPtr(&waiter_tls)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     if (clone1 <= 0) exitFail(106, "clone waiter 1 failed");
 
@@ -199,9 +199,9 @@ fn challengeFutex() void {
     const stack2_top = @intFromPtr(&waiter2_stack) + waiter2_stack.len;
     const clone2 = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call waiter2Entry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -211,7 +211,7 @@ fn challengeFutex() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@intFromPtr(&waiter_tls)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     if (clone2 <= 0) exitFail(107, "clone waiter 2 failed");
 
@@ -253,7 +253,7 @@ fn challengeFutex() void {
 var blocker_pipe: [2]i32 align(8) = .{ -1, -1 };
 var blocker_stack: [8192]u8 align(16) = undefined;
 
-export fn blockerWorkerEntry() callconv(.C) noreturn {
+export fn blockerWorkerEntry() callconv(.c) noreturn {
     // Delay slightly to ensure main thread enters blocking sys_epoll_pwait
     var spin: usize = 0;
     while (spin < 1000000) : (spin += 1) {
@@ -410,9 +410,9 @@ fn challengeEpoll() void {
     const blk_top = @intFromPtr(&blocker_stack) + blocker_stack.len;
     const blk_clone = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call blockerWorkerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -422,7 +422,7 @@ fn challengeEpoll() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@intFromPtr(&waiter_tls)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     if (blk_clone <= 0) exitFail(241, "clone blocker worker failed");
 
@@ -440,7 +440,7 @@ fn challengeEpoll() void {
     writeStdout("[CHALLENGER14] Epoll 12-byte packing, CTL errnos, level-triggered drain & blocking wait verified!\n");
 }
 
-export fn challengerMain() callconv(.C) noreturn {
+export fn challengerMain() callconv(.c) noreturn {
     writeStdout("=== Tinux TASK-014 Adversarial Challenger Suite ===\n");
     challengeFutex();
     challengeEpoll();

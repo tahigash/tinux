@@ -181,7 +181,25 @@ The kernel unpacks the embedded or loaded CPIO archive (`initramfs.cpio`). It tr
 
 ---
 
-## 6. Licensing & Independence Compliance
+## 6. Multi-Arch HAL Boot Handoff (`TASK-039`)
+
+To decouple `kmain()` and `src/main.zig` from ISA-specific boot and descriptor initialization details, `TASK-039` introduces `src/arch/hal.zig`:
+
+1. **Architecture Convergence into `kmain()`:**
+   * **`x86_64` Path:** Xen PVH enters `_start32`, transitions via `boot.S` to 64-bit Long Mode `_start64`, and calls `kmain()`.
+   * **`aarch64` Path (`TASK-040`):** QEMU `virt` enters EL1 `_start_el1` with DTB physical pointer in `x0`, builds early TTBR0/TTBR1 identity + HHDM page tables, and calls `kmain()`.
+   * Immediately upon entry, `runFullKernel()` records `hal.setBootInfo(.{ .arch = hal.current_arch })`.
+2. **HAL-Mediated Initialization Steps:**
+   * Descriptor setup (`GDT`/`TSS` + BSP `GS_BASE` on `x86_64`, `VBAR_EL1` + BSP `TPIDR_EL1` on `aarch64`) is invoked through `hal.platform.initEarlyDescriptors()`.
+   * Interrupt gate initialization (`IDT` on `x86_64`, vector table + GICv2 stubs on `aarch64`) runs through `hal.platform.initInterruptTable()`.
+   * SMP bring-up, AP release, interrupt routing, and preemption timer calibration run through `hal.smp.*`.
+   * Fast syscall MSR/sysreg initialization and Ring 3 / EL0 jump (`enterUserMode`) run through `hal.syscall.*`.
+   * Runtime hardware abstraction metadata is exported at `/proc/hal` (`arch`, `page_size`, `irq_controller`, `online_cpus`, `max_cpus`, `hal_contract`).
+
+
+---
+
+## 7. Licensing & Independence Compliance
 
 Tinux enforces source independence across the entire boot sequence:
 * The bootloader and kernel entry stubs are written from scratch in x86_64 assembly and Zig.

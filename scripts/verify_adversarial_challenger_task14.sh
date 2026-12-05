@@ -11,7 +11,7 @@ KERNEL_BIN="zig-out/bin/tinux"
 
 ZIG_BIN="zig"
 if ! command -v "$ZIG_BIN" >/dev/null 2>&1; then
-    for cand_dir in "/c/Users/takashi/bin/zig-windows-x86_64-0.13.0" "$HOME/bin/zig"; do
+    for cand_dir in "/c/Users/takashi/bin/zig-x86_64-windows-0.17.1" "/c/Users/takashi/bin" "$HOME/bin/zig"; do
         if [[ -f "$cand_dir/zig.exe" ]] || [[ -f "$cand_dir/zig" ]]; then
             ZIG_BIN="$cand_dir/zig"
             break
@@ -67,7 +67,7 @@ echo "[CHALLENGER14_HARNESS] Packaging initramfs.cpio..."
 "$PYTHON_BIN" tools/cpio_writer.py "$INITRAMFS_ROOT" .cache/initramfs.cpio
 
 echo "[CHALLENGER14_HARNESS] Building Tinux kernel for TASK-014..."
-"$ZIG_BIN" build -Dtask=TASK-014
+"$ZIG_BIN" build -Dtask=TASK-014 -Dinitramfs=.cache/initramfs.cpio
 
 echo "[CHALLENGER14_HARNESS] Locating QEMU binary..."
 if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then

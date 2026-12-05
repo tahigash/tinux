@@ -17,7 +17,7 @@ pub const EBADF: isize = 9;
 
 // Mock disk state simulating QEMU VirtIO block backend storage
 pub const MockDisk = struct {
-    storage: [DISK_CAPACITY]u8 = [_]u8{0} ** DISK_CAPACITY,
+    storage: [DISK_CAPACITY]u8 = @splat(0),
     dev_ready: bool = true,
     total_sectors: u64 = DISK_SECTORS,
 

@@ -2,15 +2,18 @@
 set -euo pipefail
 
 # ==============================================================================
-# Tinux Specification Readiness & Quality Validator (TASK-001 .. TASK-020)
+# Tinux Specification Readiness & Design-Doc-First Gate (Phase 1 & Phase 2+)
 # Validates:
-#   1. Existence and non-emptiness (>30 lines)
-#   2. Absence of STATUS: PLACEHOLDER tags
-#   3. Zero stray clipboard markers (^\d+\s+---)
-#   4. Zero non-ASCII / Japanese characters (ord > 127)
+#   1. Phase 1 specs (TASK-001 .. TASK-020): existence, >30 lines, no
+#      STATUS: PLACEHOLDER, no stray clipboard markers, pure 7-bit ASCII.
+#   2. Phase 2 master docs: docs/ROADMAP_PHASE2.md and
+#      docs/architecture/PHASE2_ARCHITECTURE.md.
+#   3. Phase 2+ specs (TASK-021+): all standard checks PLUS mandatory
+#      Section 2.1 Design Document & Originality Provenance, existing
+#      docs/architecture/*.md design doc links, normative public specs, and
+#      original implementation attestation.
 # ==============================================================================
 
-# Locate Python interpreter for exact byte-level character validation
 PYTHON_BIN=""
 for cand in python python3 py; do
     if "$cand" -c 'import sys' >/dev/null 2>&1; then
@@ -19,68 +22,155 @@ for cand in python python3 py; do
     fi
 done
 
-echo "Checking Tinux specification readiness (TASK-001 .. TASK-020)..."
-READY_COUNT=0
-TOTAL_SPECS=20
-
-for num in $(seq -f "%03g" 1 "$TOTAL_SPECS"); do
-    FILE="docs/specs/SPEC_TASK_${num}.md"
-
-    if [ ! -f "$FILE" ]; then
-        echo "  [PENDING] $FILE (file missing)"
-        continue
-    fi
-
-    LINE_COUNT=$(wc -l < "$FILE" | tr -d ' ')
-    if [ "$LINE_COUNT" -le 30 ]; then
-        echo "  [PENDING] $FILE (fewer than 30 lines: $LINE_COUNT lines)"
-        continue
-    fi
-
-    if grep -q "STATUS: PLACEHOLDER" "$FILE"; then
-        echo "  [PENDING] $FILE (contains STATUS: PLACEHOLDER)"
-        continue
-    fi
-
-    if grep -qE "^[0-9]+[[:space:]]+---" "$FILE"; then
-        echo "  [PENDING] $FILE (contains clipboard marker '^[0-9]+ ---')"
-        continue
-    fi
-
-    # Enforce pure ASCII (0 non-ASCII / Japanese characters, ord <= 127)
-    HAS_NON_ASCII=0
+is_pure_ascii() {
+    local file="$1"
     if [ -n "$PYTHON_BIN" ]; then
-        if ! "$PYTHON_BIN" -c '
+        "$PYTHON_BIN" -c '
 import sys
-try:
-    with open(sys.argv[1], "rb") as f:
-        data = f.read()
-    sys.exit(1 if any(b > 127 for b in data) else 0)
-except Exception:
-    sys.exit(2)
-' "$FILE" >/dev/null 2>&1; then
-            HAS_NON_ASCII=1
-        fi
+with open(sys.argv[1], "rb") as f:
+    data = f.read()
+sys.exit(1 if any(b > 127 for b in data) else 0)
+' "$file" >/dev/null 2>&1
+        return $?
     else
-        # Fallback using tr to count bytes outside standard 7-bit ASCII
-        NON_ASCII_COUNT=$(LC_ALL=C tr -d '\000-\177' < "$FILE" | wc -c | tr -d ' ')
-        if [ "$NON_ASCII_COUNT" -gt 0 ]; then
-            HAS_NON_ASCII=1
-        fi
+        local non_ascii_count
+        non_ascii_count=$(LC_ALL=C tr -d '\000-\177' < "$file" | wc -c | tr -d ' ')
+        [ "$non_ascii_count" -eq 0 ]
+        return $?
+    fi
+}
+
+check_common_doc() {
+    local file="$1"
+    if [ ! -f "$file" ]; then
+        echo "  [PENDING] $file (file missing)"
+        return 1
     fi
 
-    if [ "$HAS_NON_ASCII" -eq 1 ]; then
-        echo "  [PENDING] $FILE (contains non-ASCII or Japanese characters)"
-        continue
+    local line_count
+    line_count=$(wc -l < "$file" | tr -d ' ')
+    if [ "$line_count" -le 30 ]; then
+        echo "  [PENDING] $file (fewer than 30 lines: $line_count lines)"
+        return 1
     fi
 
-    echo "  [READY]   $FILE"
-    READY_COUNT=$((READY_COUNT + 1))
+    if grep -q "STATUS: PLACEHOLDER" "$file"; then
+        echo "  [PENDING] $file (contains STATUS: PLACEHOLDER)"
+        return 1
+    fi
+
+    if grep -qE "^[0-9]+[[:space:]]+---" "$file"; then
+        echo "  [PENDING] $file (contains clipboard marker '^[0-9]+ ---')"
+        return 1
+    fi
+
+    if ! is_pure_ascii "$file"; then
+        echo "  [PENDING] $file (contains non-ASCII or non-7-bit characters)"
+        return 1
+    fi
+
+    return 0
+}
+
+echo "Checking Tinux Phase 1 specification readiness (TASK-001 .. TASK-020)..."
+PHASE1_READY=0
+PHASE1_TOTAL=20
+
+for num in $(seq -f "%03g" 1 "$PHASE1_TOTAL"); do
+    FILE="docs/specs/SPEC_TASK_${num}.md"
+    if check_common_doc "$FILE"; then
+        echo "  [READY]   $FILE"
+        PHASE1_READY=$((PHASE1_READY + 1))
+    fi
 done
 
-echo "Summary: ${READY_COUNT}/${TOTAL_SPECS} specifications ready for Builder execution."
+echo "Phase 1 Summary: ${PHASE1_READY}/${PHASE1_TOTAL} specifications ready."
+echo ""
+echo "Checking Tinux Phase 2 governance & Design-Doc-First gate (TASK-021+)..."
 
-if [ "$READY_COUNT" -eq "$TOTAL_SPECS" ]; then
+PHASE2_FAIL=0
+
+for GOV_DOC in "docs/ROADMAP_PHASE2.md" "docs/architecture/PHASE2_ARCHITECTURE.md"; do
+    if check_common_doc "$GOV_DOC"; then
+        echo "  [READY]   $GOV_DOC"
+    else
+        PHASE2_FAIL=1
+    fi
+done
+
+if [ ! -f "docs/specs/SPEC_TASK_021.md" ]; then
+    echo "  [PENDING] docs/specs/SPEC_TASK_021.md (required starter Phase 2 spec missing)"
+    PHASE2_FAIL=1
+fi
+
+PHASE2_READY=0
+PHASE2_TOTAL=0
+
+for FILE in docs/specs/SPEC_TASK_*.md; do
+    [ -e "$FILE" ] || continue
+    BASE=$(basename "$FILE")
+    TASK_NUM=$(echo "$BASE" | sed -nE 's/^SPEC_TASK_0*([0-9]+)\.md$/\1/p')
+    if [ -z "$TASK_NUM" ] || [ "$TASK_NUM" -lt 21 ]; then
+        continue
+    fi
+
+    PHASE2_TOTAL=$((PHASE2_TOTAL + 1))
+
+    if ! check_common_doc "$FILE"; then
+        PHASE2_FAIL=1
+        continue
+    fi
+
+    if ! grep -q "2\.1 Design Document & Originality Provenance" "$FILE"; then
+        echo "  [PENDING] $FILE (missing Section '2.1 Design Document & Originality Provenance')"
+        PHASE2_FAIL=1
+        continue
+    fi
+
+    SEC21_BODY=$(awk '/^### 2\.1 Design Document & Originality Provenance/{flag=1; next} /^(---|## )/{flag=0} flag{print}' "$FILE")
+
+    if ! printf '%s\n' "$SEC21_BODY" | grep -q "Normative Public Specifications:"; then
+        echo "  [PENDING] $FILE (Section 2.1 missing 'Normative Public Specifications:')"
+        PHASE2_FAIL=1
+        continue
+    fi
+
+    if ! printf '%s\n' "$SEC21_BODY" | grep -q "Original Implementation Attestation:"; then
+        echo "  [PENDING] $FILE (Section 2.1 missing 'Original Implementation Attestation:')"
+        PHASE2_FAIL=1
+        continue
+    fi
+
+    ARCH_REFS=$(printf '%s\n' "$SEC21_BODY" | grep -oE 'docs/architecture/[A-Za-z0-9_.-]+\.md' | sort -u || true)
+    if [ -z "$ARCH_REFS" ]; then
+        echo "  [PENDING] $FILE (Section 2.1 must reference at least one docs/architecture/*.md design doc)"
+        PHASE2_FAIL=1
+        continue
+    fi
+
+    REF_FAIL=0
+    for ARCH_DOC in $ARCH_REFS; do
+        if [ ! -f "$ARCH_DOC" ]; then
+            echo "  [PENDING] $FILE (referenced design doc '$ARCH_DOC' does not exist)"
+            REF_FAIL=1
+        elif ! check_common_doc "$ARCH_DOC" >/dev/null; then
+            echo "  [PENDING] $FILE (referenced design doc '$ARCH_DOC' failed doc quality/ASCII check)"
+            REF_FAIL=1
+        fi
+    done
+
+    if [ "$REF_FAIL" -ne 0 ]; then
+        PHASE2_FAIL=1
+        continue
+    fi
+
+    echo "  [READY]   $FILE (Design-Doc-First & Originality gate passed)"
+    PHASE2_READY=$((PHASE2_READY + 1))
+done
+
+echo "Phase 2 Summary: ${PHASE2_READY}/${PHASE2_TOTAL} specifications ready."
+
+if [ "$PHASE1_READY" -eq "$PHASE1_TOTAL" ] && [ "$PHASE2_FAIL" -eq 0 ] && [ "$PHASE2_TOTAL" -ge 1 ]; then
     exit 0
 else
     exit 1

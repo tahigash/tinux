@@ -14,6 +14,8 @@
 _start32:
     cli
     cld
+    /* 0. Preserve Xen PVH hvm_start_info physical address passed in %ebx */
+    movl %ebx, pvh_start_info_phys
     /* 1. Build temporary 4-level page tables identity-mapping first 1 GiB (512 x 2MiB pages) */
     movl $boot_pdpt, %eax
     orl  $0x03, %eax            /* Present | Writable */
@@ -37,10 +39,22 @@ _start32:
     /* 3. Load CR3 with boot_pml4 physical address */
     movl $boot_pml4, %eax
     movl %eax, %cr3
-    /* 4. Enable Long Mode (LME = Bit 8) in IA32_EFER MSR (0xC0000080) */
+    /* 4. Enable Long Mode (LME = Bit 8) and NXE (Bit 11 if CPUID 0x80000001 EDX[20]) in IA32_EFER */
+    xorl %esi, %esi
+    movl $0x80000000, %eax
+    cpuid
+    cmpl $0x80000001, %eax
+    jb 2f
+    movl $0x80000001, %eax
+    cpuid
+    testl $0x00100000, %edx
+    jz 2f
+    movl $0x00000800, %esi
+2:
     movl $0xC0000080, %ecx
     rdmsr
     orl  $0x00000100, %eax
+    orl  %esi, %eax
     wrmsr
     /* 5. Enable Paging (PG=Bit 31), Write Protect (WP=Bit 16), FPU/SSE (MP=Bit 1, clear EM=Bit 2) in CR0 */
     movl %cr0, %eax
@@ -78,6 +92,10 @@ boot_gdtr:
     .word boot_gdt_end - boot_gdt - 1
     .quad boot_gdt
 .section .boot.bss, "aw", @nobits
+.align 4
+.global pvh_start_info_phys
+pvh_start_info_phys:
+    .skip 4
 .align 4096
 boot_pml4:
     .skip 4096

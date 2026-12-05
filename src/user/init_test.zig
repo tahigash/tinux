@@ -7,7 +7,7 @@ inline fn syscall1(number: usize, arg1: usize) usize {
         : [ret] "={rax}" (-> usize),
         : [num] "{rax}" (number),
           [a1] "{rdi}" (arg1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -17,7 +17,7 @@ inline fn syscall2(number: usize, arg1: usize, arg2: usize) usize {
         : [num] "{rax}" (number),
           [a1] "{rdi}" (arg1),
           [a2] "{rsi}" (arg2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -28,7 +28,7 @@ inline fn syscall3(number: usize, arg1: usize, arg2: usize, arg3: usize) usize {
           [a1] "{rdi}" (arg1),
           [a2] "{rsi}" (arg2),
           [a3] "{rdx}" (arg3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -51,7 +51,7 @@ var tls_block: TlsBlock = .{
     .magic = 0xBEEF_CAFE_FEED_FACE,
 };
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ movq %rsp, %rdi
         \\ andq $-16, %rsp

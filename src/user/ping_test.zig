@@ -6,7 +6,7 @@ const SockAddrIn = extern struct {
     sin_family: u16 = AF_INET,
     sin_port: u16 = 0,
     sin_addr: [4]u8 = .{ 10, 0, 2, 2 }, // QEMU SLIRP Gateway 10.0.2.2
-    sin_zero: [8]u8 = [_]u8{0} ** 8,
+    sin_zero: [8]u8 = @splat(0),
 };
 const IcmpEchoPkt = extern struct {
     icmp_type: u8 = 8, // Echo Request
@@ -16,7 +16,7 @@ const IcmpEchoPkt = extern struct {
     sequence: u16 align(1) = 0x0100, // Seq 1 in BE
     payload: [16]u8 = "TINUX_ICMP_PING!".*,
 };
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call pingMain
@@ -27,7 +27,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
@@ -37,7 +37,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall6(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) isize {
@@ -50,7 +50,7 @@ inline fn syscall6(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: u
           [a4] "{r10}" (a4),
           [a5] "{r8}" (a5),
           [a6] "{r9}" (a6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 fn writeStdout(msg: []const u8) void {
@@ -60,7 +60,7 @@ fn failExit(code: usize) noreturn {
     _ = syscall1(231, code);
     unreachable;
 }
-export fn pingMain() callconv(.C) noreturn {
+export fn pingMain() callconv(.c) noreturn {
     // 1. Create Linux ICMP socket: socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
     const sock_fd = syscall3(41, AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
     if (sock_fd < 0) failExit(10);

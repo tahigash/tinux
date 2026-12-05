@@ -19,7 +19,7 @@ pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 
 pub const MockVirtioBlk = struct {
-    storage: [DISK_CAPACITY]u8 = [_]u8{0} ** DISK_CAPACITY,
+    storage: [DISK_CAPACITY]u8 = @splat(0),
     dev_ready: bool = true,
     sectors_count: u64 = MAX_SECTORS,
 
@@ -40,7 +40,7 @@ pub const MockVirtioBlk = struct {
 };
 
 pub const MockVfsNode = struct {
-    name_buf: [128]u8 = [_]u8{0} ** 128,
+    name_buf: [128]u8 = @splat(0),
     name_len: usize = 0,
     mode: u32 = 0,
     size: usize = 0,
@@ -65,12 +65,12 @@ pub const MockVfsNode = struct {
 };
 
 pub const MockVfs = struct {
-    nodes: [MAX_NODES]MockVfsNode = [_]MockVfsNode{.{}} ** MAX_NODES,
+    nodes: [MAX_NODES]MockVfsNode = @splat(.{}),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) MockVfs {
         return .{
-            .nodes = [_]MockVfsNode{.{}} ** MAX_NODES,
+            .nodes = @splat(.{}),
             .allocator = allocator,
         };
     }
@@ -169,7 +169,7 @@ pub const TarFsTestEngine = struct {
     blk: *MockVirtioBlk,
     vfs: *MockVfs,
     is_mounted: bool = false,
-    mount_prefix_buf: [64]u8 = [_]u8{ 'm', 'n', 't' } ++ [_]u8{0} ** 61,
+    mount_prefix_buf: [64]u8 = [_]u8{ 'm', 'n', 't' } ++ @as([61]u8, @splat(0)),
     mount_prefix_len: usize = 3,
 
     pub fn mountPrefix(self: *const TarFsTestEngine) []const u8 {
@@ -276,7 +276,7 @@ pub const TarFsTestEngine = struct {
                 const rel_name = n_name[prefix.len + 1 ..];
                 if (rel_name.len == 0) continue;
 
-                var hdr: [512]u8 = [_]u8{0} ** 512;
+                var hdr: [512]u8 = @splat(0);
                 const is_dir = node.isDir();
 
                 if (is_dir) {
@@ -342,7 +342,7 @@ pub const TarFsTestEngine = struct {
             }
         }
 
-        var zero_buf: [512]u8 = [_]u8{0} ** 512;
+        var zero_buf: [512]u8 = @splat(0);
         if (!self.blk.rwSector(sector, &zero_buf, true)) return error.IoError;
         sector += 1;
         if (!self.blk.rwSector(sector, &zero_buf, true)) return error.IoError;
@@ -407,7 +407,7 @@ test "Challenge 2: Robust Handling of Invalid Magic & Corrupted Headers" {
     defer vfs.deinit();
 
     // Scenario A: Non-zero disk with invalid magic (e.g. MBR partition table or garbage)
-    var garbage: [512]u8 = [_]u8{0xAA} ** 512;
+    var garbage: [512]u8 = @splat(0xAA);
     _ = blk.rwSector(0, &garbage, true);
 
     var tar = TarFsTestEngine{ .blk = &blk, .vfs = &vfs };
@@ -417,13 +417,13 @@ test "Challenge 2: Robust Handling of Invalid Magic & Corrupted Headers" {
     tar.is_mounted = false;
 
     // Scenario B: Header with "ustar" magic but malformed non-octal size string "ZZZZ"
-    var malformed_hdr: [512]u8 = [_]u8{0} ** 512;
+    var malformed_hdr: [512]u8 = @splat(0);
     @memcpy(malformed_hdr[0..8], "bad.txt\x00");
     @memcpy(malformed_hdr[257..263], "ustar\x00");
     @memcpy(malformed_hdr[124..136], "ZZZZZZZZZZZ\x00"); // non-octal
     _ = blk.rwSector(0, &malformed_hdr, true);
     // Followed by dual zero blocks
-    var zero_blk: [512]u8 = [_]u8{0} ** 512;
+    var zero_blk: [512]u8 = @splat(0);
     _ = blk.rwSector(1, &zero_blk, true);
     _ = blk.rwSector(2, &zero_blk, true);
 
@@ -536,7 +536,7 @@ test "Challenge 4: VFS unmountChildNodes Scoping & Prefix Substring Isolation" {
 }
 
 test "Challenge 5: 8-Space Checksum Strict POSIX Algorithm Invariant" {
-    var hdr: [512]u8 = [_]u8{0} ** 512;
+    var hdr: [512]u8 = @splat(0);
     @memcpy(hdr[0..13], "testfile.txt\x00");
     _ = try std.fmt.bufPrint(hdr[100..108], "{o:0>7}\x00", .{0o644});
     @memcpy(hdr[108..116], "0000000\x00");

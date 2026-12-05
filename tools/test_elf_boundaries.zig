@@ -198,25 +198,24 @@ fn checkStackAlignmentFormula(argv_len: usize, envp_len: usize) bool {
 }
 
 pub fn main() !void {
-    const stdout = std.io.getStdOut().writer();
-    try stdout.print("[CHALLENGE] Starting Host ELF & Auxv Empirical Validation...\n", .{});
+    std.debug.print("[CHALLENGE] Starting Host ELF & Auxv Empirical Validation...\n", .{});
 
     // 1. Structure Assertions
-    try stdout.print("[CHALLENGE 1] Verifying ELF ABI struct sizes & offsets...\n", .{});
+    std.debug.print("[CHALLENGE 1] Verifying ELF ABI struct sizes & offsets...\n", .{});
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(Elf64_Ehdr));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(Elf64_Phdr));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(extern struct { a_type: u64, a_val: u64 }));
-    try stdout.print("  [PASS] Elf64_Ehdr (64B), Elf64_Phdr (56B), Elf64_Auxv (16B) conform to AMD64 ABI\n", .{});
+    std.debug.print("  [PASS] Elf64_Ehdr (64B), Elf64_Phdr (56B), Elf64_Auxv (16B) conform to AMD64 ABI\n", .{});
 
     // 2. Truncated and Corrupted ELFs
-    try stdout.print("[CHALLENGE 2] Testing malformed ELF boundary conditions...\n", .{});
+    std.debug.print("[CHALLENGE 2] Testing malformed ELF boundary conditions...\n", .{});
 
     // 2a. Short ELF (< 64 bytes)
-    const short_elf = [_]u8{ 0x7F, 'E', 'L', 'F' } ++ [_]u8{0} ** 30;
+    const short_elf = [_]u8{ 0x7F, 'E', 'L', 'F' } ++ @as([30]u8, @splat(0));
     try std.testing.expectError(error.InvalidElfMagic, validateAndCalculateElfSegments(&short_elf, MAIN_PIE_LOAD_BIAS));
 
     // 2b. Corrupted Magic
-    var bad_magic: [128]u8 = [_]u8{0} ** 128;
+    var bad_magic: [128]u8 = @splat(0);
     bad_magic[0] = 0x7E;
     bad_magic[1] = 'E';
     bad_magic[2] = 'L';
@@ -224,21 +223,21 @@ pub fn main() !void {
     try std.testing.expectError(error.InvalidElfMagic, validateAndCalculateElfSegments(&bad_magic, MAIN_PIE_LOAD_BIAS));
 
     // 2c. 32-bit ELF (ELFCLASS32: e_ident[4] = 1)
-    var elf_32: [128]u8 = [_]u8{0} ** 128;
+    var elf_32: [128]u8 = @splat(0);
     @memcpy(elf_32[0..4], "\x7FELF");
     elf_32[4] = 1; // 32-bit
     elf_32[5] = 1; // little endian
     try std.testing.expectError(error.UnsupportedArchitecture, validateAndCalculateElfSegments(&elf_32, MAIN_PIE_LOAD_BIAS));
 
     // 2d. Big-endian ELF (e_ident[5] = 2)
-    var elf_be: [128]u8 = [_]u8{0} ** 128;
+    var elf_be: [128]u8 = @splat(0);
     @memcpy(elf_be[0..4], "\x7FELF");
     elf_be[4] = 2; // 64-bit
     elf_be[5] = 2; // big-endian
     try std.testing.expectError(error.UnsupportedArchitecture, validateAndCalculateElfSegments(&elf_be, MAIN_PIE_LOAD_BIAS));
 
     // 2e. Non x86-64 Architecture (e_machine = 3 e.g. i386)
-    var elf_arm: [128]u8 = [_]u8{0} ** 128;
+    var elf_arm: [128]u8 = @splat(0);
     @memcpy(elf_arm[0..4], "\x7FELF");
     elf_arm[4] = 2;
     elf_arm[5] = 1;
@@ -246,11 +245,11 @@ pub fn main() !void {
     elf_arm[18] = 3; // EM_386
     try std.testing.expectError(error.UnsupportedArchitecture, validateAndCalculateElfSegments(&elf_arm, MAIN_PIE_LOAD_BIAS));
 
-    try stdout.print("  [PASS] Corrupted/unsupported header rejections verified\n", .{});
+    std.debug.print("  [PASS] Corrupted/unsupported header rejections verified\n", .{});
 
     // 3. Segment Boundary Conditions: p_filesz > p_memsz
-    try stdout.print("[CHALLENGE 3] Testing p_filesz > p_memsz violation...\n", .{});
-    var elf_invalid_seg: [128]u8 = [_]u8{0} ** 128;
+    std.debug.print("[CHALLENGE 3] Testing p_filesz > p_memsz violation...\n", .{});
+    var elf_invalid_seg: [128]u8 = @splat(0);
     @memcpy(elf_invalid_seg[0..4], "\x7FELF");
     elf_invalid_seg[4] = 2; // 64-bit
     elf_invalid_seg[5] = 1; // little endian
@@ -268,20 +267,20 @@ pub fn main() !void {
     std.mem.writeInt(u64, elf_invalid_seg[104..112], 100, .little); // p_memsz = 100
 
     try std.testing.expectError(error.InvalidSegment, validateAndCalculateElfSegments(&elf_invalid_seg, MAIN_PIE_LOAD_BIAS));
-    try stdout.print("  [PASS] p_filesz (200) > p_memsz (100) correctly rejected with InvalidSegment\n", .{});
+    std.debug.print("  [PASS] p_filesz (200) > p_memsz (100) correctly rejected with InvalidSegment\n", .{});
 
     // 4. Testing Segment Memory Overflow past USER_ADDR_MAX
-    try stdout.print("[CHALLENGE 4] Testing segment memory overflow past USER_ADDR_MAX...\n", .{});
+    std.debug.print("[CHALLENGE 4] Testing segment memory overflow past USER_ADDR_MAX...\n", .{});
     std.mem.writeInt(u64, elf_invalid_seg[80..88], USER_ADDR_MAX - 100, .little); // p_vaddr
     std.mem.writeInt(u64, elf_invalid_seg[96..104], 50, .little); // p_filesz = 50
     std.mem.writeInt(u64, elf_invalid_seg[104..112], 200, .little); // p_memsz = 200 (crosses USER_ADDR_MAX)
     try std.testing.expectError(error.InvalidSegment, validateAndCalculateElfSegments(&elf_invalid_seg, MAIN_PIE_LOAD_BIAS));
-    try stdout.print("  [PASS] Segment exceeding USER_ADDR_MAX correctly rejected with InvalidSegment\n", .{});
+    std.debug.print("  [PASS] Segment exceeding USER_ADDR_MAX correctly rejected with InvalidSegment\n", .{});
 
     // 5. Testing PT_INTERP Extraction and Edge Cases
-    try stdout.print("[CHALLENGE 5] Testing extractInterpPath boundary conditions...\n", .{});
+    std.debug.print("[CHALLENGE 5] Testing extractInterpPath boundary conditions...\n", .{});
     // Valid PT_INTERP
-    var elf_dyn: [256]u8 = [_]u8{0} ** 256;
+    var elf_dyn: [256]u8 = @splat(0);
     @memcpy(elf_dyn[0..4], "\x7FELF");
     elf_dyn[4] = 2;
     elf_dyn[5] = 1;
@@ -303,30 +302,30 @@ pub fn main() !void {
     const extracted = extractInterpPath(&elf_dyn);
     try std.testing.expect(extracted != null);
     try std.testing.expectEqualStrings("/lib/ld-musl-x86_64.so.1", extracted.?);
-    try stdout.print("  [PASS] extractInterpPath correctly recovered interpreter path\n", .{});
+    std.debug.print("  [PASS] extractInterpPath correctly recovered interpreter path\n", .{});
 
     // 5b. PT_INTERP offset out of bounds
     std.mem.writeInt(u64, elf_dyn[72..80], 500, .little); // p_offset = 500 > elf_dyn.len
     const extracted_oob = extractInterpPath(&elf_dyn);
     try std.testing.expect(extracted_oob == null);
-    try stdout.print("  [PASS] Out-of-bounds PT_INTERP safely returned null\n", .{});
+    std.debug.print("  [PASS] Out-of-bounds PT_INTERP safely returned null\n", .{});
 
     // 6. Stack Alignment Verification across 2500 argv/envp combinations
-    try stdout.print("[CHALLENGE 6] Testing 16-byte stack alignment across 2500 (argc, envc) variations...\n", .{});
+    std.debug.print("[CHALLENGE 6] Testing 16-byte stack alignment across 2500 (argc, envc) variations...\n", .{});
     var argc_test: usize = 0;
     while (argc_test < 50) : (argc_test += 1) {
         var envc_test: usize = 0;
         while (envc_test < 50) : (envc_test += 1) {
             if (!checkStackAlignmentFormula(argc_test, envc_test)) {
-                try stdout.print("  [FAIL] Alignment violated for argc={d}, envc={d}\n", .{ argc_test, envc_test });
+                std.debug.print("  [FAIL] Alignment violated for argc={d}, envc={d}\n", .{ argc_test, envc_test });
                 return error.InvalidSegment;
             }
         }
     }
-    try stdout.print("  [PASS] All 2500 (argc 0..49, envc 0..49) configurations produce 16-byte aligned RSP\n", .{});
+    std.debug.print("  [PASS] All 2500 (argc 0..49, envc 0..49) configurations produce 16-byte aligned RSP\n", .{});
 
     // 7. Static vs Dynamic Auxv Values
-    try stdout.print("[CHALLENGE 7] Validating Static vs Dynamic Auxv Tag Specifications...\n", .{});
+    std.debug.print("[CHALLENGE 7] Validating Static vs Dynamic Auxv Tag Specifications...\n", .{});
     // Static executable:
     // AT_BASE = 0
     // AT_ENTRY = main_entry_rip
@@ -337,7 +336,7 @@ pub fn main() !void {
     try std.testing.expectEqual(@as(usize, 0x1800_0000), INTERP_LOAD_BIAS);
     try std.testing.expectEqual(@as(usize, 0x0040_0000), MAIN_PIE_LOAD_BIAS);
     try std.testing.expectEqual(@as(usize, 0x003F_F000), FALLBACK_PHDR_VADDR);
-    try stdout.print("  [PASS] Static vs Dynamic memory layout constants verified\n", .{});
+    std.debug.print("  [PASS] Static vs Dynamic memory layout constants verified\n", .{});
 
-    try stdout.print("\n[CHALLENGE] ALL 7 HOST EMPIRICAL CHALLENGES PASSED CLEANLY!\n", .{});
+    std.debug.print("\n[CHALLENGE] ALL 7 HOST EMPIRICAL CHALLENGES PASSED CLEANLY!\n", .{});
 }

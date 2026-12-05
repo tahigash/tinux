@@ -31,7 +31,7 @@ pub const SockAddrIn = extern struct {
     sin_family: u16 = AF_INET,
     sin_port: u16 = 0,
     sin_addr: [4]u8 = .{ 10, 0, 2, 2 },
-    sin_zero: [8]u8 = [_]u8{0} ** 8,
+    sin_zero: [8]u8 = @splat(0),
 };
 
 pub const IcmpEchoPkt = extern struct {
@@ -43,7 +43,7 @@ pub const IcmpEchoPkt = extern struct {
     payload: [16]u8 = "CHALLENGER_PING!".*,
 };
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
@@ -51,15 +51,15 @@ pub export fn _start() callconv(.Naked) noreturn {
 }
 
 inline fn sys1(n: usize, a1: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5), [f] "{r9}" (a6) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5), [f] "{r9}" (a6) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 fn puts(msg: []const u8) void {
@@ -108,7 +108,7 @@ fn assertEqual(desc: []const u8, expected: isize, actual: isize) void {
     }
 }
 
-export fn challengerMain() callconv(.C) noreturn {
+export fn challengerMain() callconv(.c) noreturn {
     puts("[CHALLENGER_M17] Starting empirical adversarial testing for TASK-017...\n");
 
     // ========================================================================

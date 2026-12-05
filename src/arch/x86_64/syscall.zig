@@ -1,5 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const gdt = @import("gdt.zig");
+const percpu = @import("percpu.zig");
 
 pub const MSR_EFER: u32 = 0xC000_0080;
 pub const MSR_STAR: u32 = 0xC000_0081;
@@ -37,12 +39,51 @@ pub const SyscallFrame = extern struct {
     }
 };
 
-extern fn syscallEntry() callconv(.C) void;
-pub extern fn enterUserMode(entry_rip: usize, user_rsp: usize) callconv(.C) noreturn;
+const asm_externs = if (builtin.os.tag == .freestanding) struct {
+    extern fn syscallEntry() callconv(.c) void;
+    extern fn enterUserMode(entry_rip: usize, user_rsp: usize) callconv(.c) noreturn;
+    extern fn resumeSyscallFrame(frame: *SyscallFrame) callconv(.c) noreturn;
+    extern fn resumeTrapFrame(frame: *const anyopaque) callconv(.c) noreturn;
+    extern fn switchToSchedStack(
+        sched_rsp: usize,
+        entry: *const fn (usize) callconv(.c) noreturn,
+        arg: usize,
+    ) callconv(.c) noreturn;
+} else struct {};
 
-var default_syscall_stack: [16384]u8 align(16) = undefined;
-export var kernel_rsp_scratch: usize = 0;
-export var user_rsp_scratch: usize = 0;
+pub fn enterUserMode(entry_rip: usize, user_rsp: usize) noreturn {
+    if (comptime builtin.os.tag == .freestanding) {
+        asm_externs.enterUserMode(entry_rip, user_rsp);
+    }
+    unreachable;
+}
+
+pub fn resumeSyscallFrame(frame: *SyscallFrame) noreturn {
+    if (comptime builtin.os.tag == .freestanding) {
+        asm_externs.resumeSyscallFrame(frame);
+    }
+    unreachable;
+}
+
+pub fn resumeTrapFrame(frame: *const anyopaque) noreturn {
+    if (comptime builtin.os.tag == .freestanding) {
+        asm_externs.resumeTrapFrame(frame);
+    }
+    unreachable;
+}
+
+pub fn switchToSchedStack(
+    sched_rsp: usize,
+    entry: *const fn (usize) callconv(.c) noreturn,
+    arg: usize,
+) noreturn {
+    if (comptime builtin.os.tag == .freestanding) {
+        asm_externs.switchToSchedStack(sched_rsp, entry, arg);
+    }
+    unreachable;
+}
+
+var default_syscall_stack: [65536]u8 align(16) = undefined;
 
 pub inline fn rdmsr(msr: u32) u64 {
     var low: u32 = undefined;
@@ -63,24 +104,28 @@ pub inline fn wrmsr(msr: u32, val: u64) void {
         : [msr] "{ecx}" (msr),
           [low] "{eax}" (low),
           [high] "{edx}" (high),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
 pub fn setKernelRsp(rsp: usize) void {
-    kernel_rsp_scratch = rsp;
+    percpu.current().kernel_rsp = rsp;
     gdt.setKernelStack(rsp);
 }
 
-pub fn init() void {
-    const top = @intFromPtr(&default_syscall_stack) + default_syscall_stack.len;
-    setKernelRsp(top);
-
+pub fn initForCpu() void {
+    if (comptime builtin.os.tag != .freestanding) return;
     const efer = rdmsr(MSR_EFER);
     wrmsr(MSR_EFER, efer | EFER_SCE);
 
     const star: u64 = (@as(u64, 0x0010) << 48) | (@as(u64, 0x0008) << 32);
     wrmsr(MSR_STAR, star);
-    wrmsr(MSR_LSTAR, @intFromPtr(&syscallEntry));
+    wrmsr(MSR_LSTAR, @intFromPtr(&asm_externs.syscallEntry));
     wrmsr(MSR_FMASK, 0x0000_0004_0700);
+}
+
+pub fn init() void {
+    const top = @intFromPtr(&default_syscall_stack) + default_syscall_stack.len;
+    setKernelRsp(top);
+    initForCpu();
 }

@@ -21,6 +21,29 @@ for cand in python python3 py; do
         break
     fi
 done
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    for cand_dir in "/c/Users/takashi/bin/qemu" "/c/Program Files/qemu" "$HOME/bin/qemu" "/c/qemu"; do
+        if [[ -f "$cand_dir/qemu-system-x86_64.exe" ]] || [[ -f "$cand_dir/qemu-system-x86_64" ]]; then
+            export PATH="$cand_dir:$PATH"
+            break
+        fi
+    done
+fi
+if ! command -v zig >/dev/null 2>&1; then
+    for cand_dir in \
+        "/c/Users/takashi/bin/zig-x86_64-windows-0.17.1" \
+        "/c/Users/takashi/bin" \
+        "$HOME/bin/zig-x86_64-windows-0.17.1" \
+        "$HOME/bin" \
+        ".cache/toolchain/zig-x86_64-windows-0.17.1" \
+        ".cache/toolchain/zig-0.17.1" \
+        "$HOME/.local/bin"; do
+        if [[ -f "$cand_dir/zig.exe" ]] || [[ -f "$cand_dir/zig" ]]; then
+            export PATH="$cand_dir:$PATH"
+            break
+        fi
+    done
+fi
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --stage|--target)
@@ -68,6 +91,9 @@ detect_current_stage() {
     fi
     if (( max_stage == 0 )); then
         max_stage=1
+    fi
+    if (( max_stage > 20 )); then
+        max_stage=20
     fi
     echo "$max_stage"
 }
@@ -195,7 +221,11 @@ if (( CURRENT_STAGE_NUM >= 12 )) && [[ -f "$KERNEL_BIN" ]]; then
             dd if=/dev/zero of="$MATRIX_DISK" bs=1M count=1 status=none
             printf "[TINUX_DISK_SECTOR0] Host-provisioned VirtIO-Block image ready!\n" | dd of="$MATRIX_DISK" conv=notrunc status=none
         fi
-        QEMU_EXTRA_ARGS+=(-drive "file=$MATRIX_DISK,format=raw,if=none,id=drv0" -device "virtio-blk-pci,drive=drv0,disable-legacy=off")
+        QEMU_MATRIX_DISK="$MATRIX_DISK"
+        if command -v cygpath >/dev/null 2>&1; then
+            QEMU_MATRIX_DISK=$(cygpath -m "$MATRIX_DISK")
+        fi
+        QEMU_EXTRA_ARGS+=(-drive "file=$QEMU_MATRIX_DISK,format=raw,if=none,id=drv0" -device "virtio-blk-pci,drive=drv0,disable-legacy=off")
     fi
     if (( CURRENT_STAGE_NUM >= 17 )); then
         QEMU_EXTRA_ARGS+=(-netdev "user,id=net0" -device "virtio-net-pci,netdev=net0,disable-legacy=off")
@@ -204,7 +234,6 @@ if (( CURRENT_STAGE_NUM >= 12 )) && [[ -f "$KERNEL_BIN" ]]; then
         QEMU_EXTRA_ARGS+=(-smp "2")
     fi
     (
-        sleep 0.4
         cat << 'CMDS_BASE'
 export REG_VAR="SUBSYSTEM_MATRIX_OK"
 echo "[REG_TTY] Interactive shell & env: $REG_VAR"
@@ -278,7 +307,18 @@ CMDS_19
 CMDS_20
         fi
         echo "exit 0"
-    ) | timeout "$TIMEOUT_SEC" qemu-system-x86_64 \
+    ) | "$PYTHON_BIN" -c '
+import sys, time
+lines = sys.stdin.readlines()
+time.sleep(1.6)
+for line in lines:
+    for ch in line:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(0.001)
+    time.sleep(0.05)
+time.sleep(3.0)
+' | timeout "$TIMEOUT_SEC" qemu-system-x86_64 \
         -kernel "$KERNEL_BIN" \
         -nographic \
         -no-reboot \

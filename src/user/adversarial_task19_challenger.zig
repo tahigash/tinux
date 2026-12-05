@@ -36,14 +36,14 @@ pub const SockAddrIn = extern struct {
     sin_family: u16 align(1) = AF_INET,
     sin_port: u16 align(1) = 0, // Big Endian
     sin_addr: [4]u8 align(1) = .{ 127, 0, 0, 1 },
-    sin_zero: [8]u8 align(1) = [_]u8{0} ** 8,
+    sin_zero: [8]u8 align(1) = @splat(0),
 
     comptime {
         std.debug.assert(@sizeOf(SockAddrIn) == 16);
     }
 };
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
@@ -51,15 +51,15 @@ pub export fn _start() callconv(.Naked) noreturn {
 }
 
 inline fn sys1(n: usize, a1: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5), [f] "{r9}" (a6) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5), [f] "{r9}" (a6) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 fn puts(msg: []const u8) void {
@@ -123,7 +123,7 @@ fn assertTrue(desc: []const u8, condition: bool) void {
     }
 }
 
-pub export fn challengerMain() callconv(.C) noreturn {
+pub export fn challengerMain() callconv(.c) noreturn {
     puts("=== Tinux Milestone M19 (TASK-019) Adversarial Challenger Suite ===\n");
 
     // -------------------------------------------------------------
@@ -236,7 +236,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
 
     // Receive with a SMALL buffer (8 bytes only).
     // In UDP, reading less than datagram length returns buffer size and DISCARDS the rest.
-    var small_buf: [8]u8 = [_]u8{0} ** 8;
+    var small_buf: [8]u8 = @splat(0);
     var from_peer: SockAddrIn = undefined;
     var from_len: u32 = @sizeOf(SockAddrIn);
     const recv_small = sys6(SYS_RECVFROM, @intCast(s_rx), @intFromPtr(&small_buf), small_buf.len, 0, @intFromPtr(&from_peer), @intFromPtr(&from_len));
@@ -260,7 +260,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
     assertEqual("sendto dgram2 (11 bytes)", @intCast(dgram2.len), sent2);
 
     // Receive full second datagram
-    var full_buf: [32]u8 = [_]u8{0} ** 32;
+    var full_buf: [32]u8 = @splat(0);
     const recv2 = sys6(SYS_RECVFROM, @intCast(s_rx), @intFromPtr(&full_buf), full_buf.len, 0, 0, 0);
     assertEqual("recvfrom full dgram2", @intCast(dgram2.len), recv2);
     assertTrue("dgram2 payload matches exact message", std.mem.eql(u8, full_buf[0..11], "MESSAGE_TWO"));
@@ -290,7 +290,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
     assertEqual("write on connected UDP socket", @intCast(conn_msg.len), wr_res);
 
     // s_srv receives via sys_read
-    var srv_rx: [32]u8 = [_]u8{0} ** 32;
+    var srv_rx: [32]u8 = @splat(0);
     const rd_res = sys3(SYS_READ, @intCast(s_srv), @intFromPtr(&srv_rx), srv_rx.len);
     assertEqual("read on s_srv", @intCast(conn_msg.len), rd_res);
     assertTrue("received connected message matches payload", std.mem.eql(u8, srv_rx[0..conn_msg.len], conn_msg));

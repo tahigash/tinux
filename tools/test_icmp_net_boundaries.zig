@@ -92,7 +92,7 @@ fn testChecksumVectors() !void {
     std.debug.print("[TEST 1] RFC 1071 Internet Checksum Edge Cases & Standard Vectors...\n", .{});
 
     // 1. All zeroes
-    const zero_buf = [_]u8{0} ** 20;
+    const zero_buf = @as([20]u8, @splat(0));
     const csum_zero = internetChecksum(&zero_buf);
     try std.testing.expectEqual(@as(u16, 0xFFFF), csum_zero);
 
@@ -116,7 +116,7 @@ fn testChecksumVectors() !void {
 
     // 4. Invariance when checksum is included into verified packet
     // Construct valid IPv4 header and verify checksum over the header with checksum field included evaluates to 0
-    var ip_hdr_bytes: [20]u8 = [_]u8{0} ** 20;
+    var ip_hdr_bytes: [20]u8 = @splat(0);
     ip_hdr_bytes[0] = 0x45; // ver_ihl
     ip_hdr_bytes[1] = 0x00; // tos
     ip_hdr_bytes[2] = 0x00; // tot_len (28)

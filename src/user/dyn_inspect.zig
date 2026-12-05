@@ -1,9 +1,9 @@
 const std = @import("std");
 
 pub export const interp_path = "/lib/ld-musl-x86_64.so.1\x00";
-pub export const abi_note: [32]u8 align(4) linksection(".note.tinux") = [_]u8{0} ** 32;
+pub export const abi_note: [32]u8 align(4) linksection(".note.tinux") = @splat(0);
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call dynMain
@@ -15,7 +15,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -26,7 +26,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -34,8 +34,8 @@ fn writeStdout(msg: []const u8) void {
     _ = syscall3(1, 1, @intFromPtr(msg.ptr), msg.len);
 }
 
-export fn dynMain() callconv(.C) noreturn {
-    asm volatile ("" : : [p1] "r" (&interp_path), [p2] "r" (&abi_note) : "memory");
+export fn dynMain() callconv(.c) noreturn {
+    asm volatile ("" : : [p1] "r" (&interp_path), [p2] "r" (&abi_note) : .{ .memory = true });
 
     // Verify the shared object mapped by ld-musl at 0x2500_0000 is accessible in our address space
     const so_slice = @as([*]const u8, @ptrFromInt(0x2500_0000))[0..24];

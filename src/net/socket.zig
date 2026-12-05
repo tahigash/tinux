@@ -1,6 +1,8 @@
 const std = @import("std");
 const task = @import("../proc/task.zig");
+const tcp = @import("tcp.zig");
 const Errno = @import("../uapi/errno.zig").Errno;
+const linux_uapi = @import("../uapi/linux.zig");
 
 pub const AF_UNIX: u16 = 1;
 pub const AF_LOCAL: u16 = 1;
@@ -14,32 +16,27 @@ pub const SOCK_NONBLOCK: u32 = 0o4000; // 0x800
 pub const SOCK_CLOEXEC: u32 = 0o2000000; // 0x80000
 
 pub const SOL_SOCKET: u32 = 1;
+pub const IPPROTO_TCP: u32 = 6;
 pub const SO_REUSEADDR: u32 = 2;
+pub const SO_TYPE: u32 = 3;
+pub const SO_ERROR: u32 = 4;
+pub const SO_SNDBUF: u32 = 7;
+pub const SO_RCVBUF: u32 = 8;
+pub const SO_KEEPALIVE: u32 = 9;
+pub const SO_ACCEPTCONN: u32 = 30;
+pub const TCP_NODELAY: u32 = 1;
+
+pub const SHUT_RD: usize = 0;
+pub const SHUT_WR: usize = 1;
+pub const SHUT_RDWR: usize = 2;
 
 pub const MAX_SOCKETS: usize = 32;
 pub const SOCK_BUF_SIZE: usize = 4096;
 pub const ACCEPT_QUEUE_LEN: usize = 8;
 pub const MAX_ACCEPT_BACKLOG: usize = ACCEPT_QUEUE_LEN;
 
-pub const SockAddrIn = extern struct {
-    sin_family: u16 align(1) = AF_INET,
-    sin_port: u16 align(1) = 0, // Big Endian
-    sin_addr: u32 align(1) = 0x0100007F, // 127.0.0.1 (0x0100007F in LE)
-    sin_zero: [8]u8 align(1) = [_]u8{0} ** 8,
-
-    comptime {
-        std.debug.assert(@sizeOf(SockAddrIn) == 16);
-    }
-};
-
-pub const SockAddrUn = extern struct {
-    sun_family: u16 align(1) = AF_UNIX,
-    sun_path: [108]u8 align(1) = [_]u8{0} ** 108,
-
-    comptime {
-        std.debug.assert(@sizeOf(SockAddrUn) == 110);
-    }
-};
+pub const SockAddrIn = linux_uapi.SockAddrIn;
+pub const SockAddrUn = linux_uapi.SockAddrUn;
 
 pub const SockReadResult = union(enum) {
     bytes: usize,
@@ -53,6 +50,7 @@ pub const SocketState = enum(u8) {
     BOUND = 2,
     LISTENING = 3,
     CONNECTED = 4,
+    CONNECTING = 5,
 };
 
 pub const Socket = struct {
@@ -64,15 +62,15 @@ pub const Socket = struct {
     nonblock: bool = false,
     state: SocketState = .CLOSED,
     bound_port: u16 = 0, // Host byte order
-    bound_path: [64]u8 = [_]u8{0} ** 64,
+    bound_path: [64]u8 = @splat(0),
     bound_path_len: usize = 0,
     peer_idx: ?usize = null,
     peer_closed: bool = false,
-    accept_queue: [ACCEPT_QUEUE_LEN]usize = [_]usize{0} ** ACCEPT_QUEUE_LEN,
+    accept_queue: [ACCEPT_QUEUE_LEN]usize = @splat(0),
     accept_head: usize = 0,
     accept_tail: usize = 0,
     accept_count: usize = 0,
-    rx_buf: [SOCK_BUF_SIZE]u8 = [_]u8{0} ** SOCK_BUF_SIZE,
+    rx_buf: [SOCK_BUF_SIZE]u8 = @splat(0),
     rx_read_pos: usize = 0,
     rx_write_pos: usize = 0,
     rx_count: usize = 0,
@@ -82,9 +80,17 @@ pub const Socket = struct {
     last_rx_port: u16 = 0,
     dgram_ready: bool = false,
     dgram_len: usize = 0,
+    tcp_conn_idx: ?usize = null,
+    bind_ip: [4]u8 = .{ 0, 0, 0, 0 },
+    so_reuseaddr: bool = false,
+    so_keepalive: bool = false,
+    tcp_nodelay: bool = false,
+    so_error: i32 = 0,
+    shut_rd: bool = false,
+    shut_wr: bool = false,
 };
 
-pub var sockets: [MAX_SOCKETS]Socket = [_]Socket{.{}} ** MAX_SOCKETS;
+pub var sockets: [MAX_SOCKETS]Socket = @splat(.{});
 var next_ephemeral_port: u16 = 49152;
 
 pub fn ensureBoundPort(idx: usize) u16 {
@@ -99,7 +105,7 @@ pub fn ensureBoundPort(idx: usize) u16 {
 }
 
 pub fn isDgramReady(port: u16) bool {
-    for (&sockets) |s| {
+    for (&sockets) |*s| {
         if (s.in_use and s.bound_port == port and s.dgram_ready) return true;
     }
     return false;
@@ -164,6 +170,9 @@ pub fn close(idx: usize) ?usize {
     if (sockets[idx].ref_count > 0) sockets[idx].ref_count -= 1;
     if (sockets[idx].ref_count == 0) {
         var wake_peer: ?usize = null;
+        if (sockets[idx].tcp_conn_idx) |conn_idx| {
+            @import("tcp.zig").kernelClose(conn_idx, @import("../drivers/timer.zig").getTicks());
+        }
         if (sockets[idx].peer_idx) |p_idx| {
             if (p_idx < MAX_SOCKETS and sockets[p_idx].in_use) {
                 sockets[p_idx].peer_closed = true;
@@ -193,12 +202,24 @@ pub fn close(idx: usize) ?usize {
 pub fn bindInet(idx: usize, port_host: u16) Errno!void {
     if (idx >= MAX_SOCKETS or !sockets[idx].in_use) return Errno.EBADF;
     if (sockets[idx].state != .UNBOUND) return Errno.EINVAL;
+    var assigned_port = port_host;
+    if (assigned_port == 0) {
+        assigned_port = next_ephemeral_port;
+        next_ephemeral_port +%= 1;
+        if (next_ephemeral_port < 49152) next_ephemeral_port = 49152;
+    }
+    const allow_reuse = sockets[idx].so_reuseaddr;
     for (&sockets, 0..) |*s, i| {
-        if (i != idx and s.in_use and s.domain == AF_INET and s.bound_port == port_host and s.state != .CLOSED) {
-            return Errno.EADDRINUSE;
+        if (i != idx and s.in_use and s.domain == AF_INET and s.bound_port == assigned_port and s.state != .CLOSED) {
+            if (s.state == .LISTENING or s.state == .BOUND or !allow_reuse) {
+                return Errno.EADDRINUSE;
+            }
         }
     }
-    sockets[idx].bound_port = port_host;
+    if (tcp.kernelHasActivePortConflict(assigned_port, allow_reuse)) {
+        return Errno.EADDRINUSE;
+    }
+    sockets[idx].bound_port = assigned_port;
     sockets[idx].state = .BOUND;
 }
 
@@ -314,7 +335,7 @@ pub fn popAccept(listen_idx: usize) ?usize {
 pub fn write(idx: usize, src: []const u8) Errno!usize {
     if (idx >= MAX_SOCKETS or !sockets[idx].in_use) return Errno.EBADF;
     const s = &sockets[idx];
-    if (s.peer_closed) return Errno.EPIPE;
+    if (s.shut_wr or s.peer_closed) return Errno.EPIPE;
     if (s.state != .CONNECTED or s.peer_idx == null) return Errno.ENOTCONN;
 
     const peer_idx = s.peer_idx.?;
@@ -351,6 +372,9 @@ pub fn read(idx: usize, dst: []u8) SockReadResult {
         }
         return .{ .would_block = {} };
     }
+    if (sock.shut_rd and sock.rx_count == 0) {
+        return .{ .eof = {} };
+    }
     if (sock.rx_count > 0) {
         const to_read = @min(dst.len, sock.rx_count);
         for (0..to_read) |i| {
@@ -366,6 +390,79 @@ pub fn read(idx: usize, dst: []u8) SockReadResult {
     }
 
     return .{ .would_block = {} };
+}
+
+pub fn pollMask(idx: usize) u32 {
+    if (idx >= MAX_SOCKETS or !sockets[idx].in_use) return linux_uapi.EPOLLERR;
+    const s = &sockets[idx];
+
+    if (s.state == .CONNECTING) {
+        if (s.tcp_conn_idx) |conn_idx| {
+            const st = tcp.kernelConnStatus(conn_idx);
+            if (st.state == .ESTABLISHED) {
+                s.state = .CONNECTED;
+                s.so_error = 0;
+                return linux_uapi.EPOLLOUT;
+            }
+            if (st.reset) {
+                s.state = .CLOSED;
+                s.so_error = 111; // ECONNREFUSED
+                return linux_uapi.EPOLLERR | linux_uapi.EPOLLHUP;
+            }
+            if (st.timed_out) {
+                s.state = .CLOSED;
+                s.so_error = 110; // ETIMEDOUT
+                return linux_uapi.EPOLLERR | linux_uapi.EPOLLHUP;
+            }
+        }
+        return 0;
+    }
+
+    if (s.state == .LISTENING) {
+        if (s.accept_count > 0) return linux_uapi.EPOLLIN;
+        if (s.tcp_conn_idx) |lconn_idx| {
+            if (tcp.kernelHasPendingAccept(lconn_idx)) return linux_uapi.EPOLLIN;
+        }
+        return 0;
+    }
+
+    if (s.tcp_conn_idx) |conn_idx| {
+        const st = tcp.kernelConnStatus(conn_idx);
+        var ready: u32 = 0;
+        if (st.rx_len > 0 or st.peer_fin or st.state == .CLOSED or s.shut_rd) ready |= linux_uapi.EPOLLIN;
+        if (st.peer_fin or st.state == .CLOSED) ready |= linux_uapi.EPOLLRDHUP | linux_uapi.EPOLLHUP;
+        if (st.reset or st.timed_out) {
+            if (s.so_error == 0) {
+                s.so_error = if (st.reset) 104 else 110;
+            }
+            ready |= linux_uapi.EPOLLERR | linux_uapi.EPOLLHUP | linux_uapi.EPOLLIN;
+        }
+        if (st.tx_avail > 0 and (st.state == .ESTABLISHED or st.state == .CLOSE_WAIT) and !s.shut_wr) {
+            ready |= linux_uapi.EPOLLOUT;
+        }
+        return ready;
+    }
+
+    if (s.sock_type == SOCK_DGRAM and s.proto != 1) {
+        var ready: u32 = 0;
+        if (s.dgram_ready or s.shut_rd) ready |= linux_uapi.EPOLLIN;
+        if (!s.shut_wr) ready |= linux_uapi.EPOLLOUT;
+        return ready;
+    }
+
+    var ready: u32 = 0;
+    if (s.rx_count > 0 or s.accept_count > 0 or s.shut_rd) ready |= linux_uapi.EPOLLIN;
+    if (s.peer_closed) ready |= linux_uapi.EPOLLHUP | linux_uapi.EPOLLIN | linux_uapi.EPOLLRDHUP;
+    if (s.state == .CONNECTED and !s.shut_wr) {
+        if (s.peer_idx) |p_idx| {
+            if (p_idx < MAX_SOCKETS and sockets[p_idx].in_use and sockets[p_idx].rx_count < SOCK_BUF_SIZE) {
+                ready |= linux_uapi.EPOLLOUT;
+            }
+        } else {
+            ready |= linux_uapi.EPOLLOUT;
+        }
+    }
+    return ready;
 }
 
 pub fn socketpair(domain: u16, sock_type: u32, nonblock: bool) Errno![2]usize {

@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call testMain
@@ -15,7 +15,7 @@ inline fn sys0(n: usize) isize {
     return asm volatile ("syscall"
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -24,7 +24,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -34,7 +34,7 @@ inline fn sys2(n: usize, a1: usize, a2: usize) isize {
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -45,7 +45,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -57,7 +57,7 @@ inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
           [d] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -115,7 +115,7 @@ fn sleepMs(ms: u64) void {
 var test_buf: [4096]u8 = undefined;
 var small_buf: [256]u8 = undefined;
 
-pub export fn testMain() callconv(.C) noreturn {
+pub export fn testMain() callconv(.c) noreturn {
     print("\n[ADVERSARIAL_TEST] START: IPC Pipe Semantics & Concurrency Suite\n");
 
     for (&test_buf, 0..) |*b, i| {
@@ -327,11 +327,11 @@ pub export fn testMain() callconv(.C) noreturn {
     var arg_noclo_w: [16]u8 = undefined;
     var arg_noclo_dup: [16]u8 = undefined;
 
-    const s_clo_r = std.fmt.bufPrintZ(&arg_clo_r, "{d}", .{cloexec_pfd1[0]}) catch "";
-    const s_clo_w = std.fmt.bufPrintZ(&arg_clo_w, "{d}", .{cloexec_pfd1[1]}) catch "";
-    const s_clo_dup = std.fmt.bufPrintZ(&arg_clo_dup, "{d}", .{@as(usize, 10)}) catch "";
-    const s_noclo_w = std.fmt.bufPrintZ(&arg_noclo_w, "{d}", .{regular_pfd[1]}) catch "";
-    const s_noclo_dup = std.fmt.bufPrintZ(&arg_noclo_dup, "{d}", .{@as(usize, 11)}) catch "";
+    const s_clo_r = std.mem.printSentinel(&arg_clo_r, "{d}", .{cloexec_pfd1[0]}, 0) catch "";
+    const s_clo_w = std.mem.printSentinel(&arg_clo_w, "{d}", .{cloexec_pfd1[1]}, 0) catch "";
+    const s_clo_dup = std.mem.printSentinel(&arg_clo_dup, "{d}", .{@as(usize, 10)}, 0) catch "";
+    const s_noclo_w = std.mem.printSentinel(&arg_noclo_w, "{d}", .{regular_pfd[1]}, 0) catch "";
+    const s_noclo_dup = std.mem.printSentinel(&arg_noclo_dup, "{d}", .{@as(usize, 11)}, 0) catch "";
 
     const child_exec = sys0(57);
     if (child_exec == 0) {

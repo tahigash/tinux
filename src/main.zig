@@ -1,28 +1,66 @@
 const std = @import("std");
 const serial = @import("drivers/serial.zig");
-const io = @import("arch/x86_64/io.zig");
-const gdt = @import("arch/x86_64/gdt.zig");
-const idt = @import("arch/x86_64/idt.zig");
+const hal = @import("arch/hal.zig");
+const io = hal.platform;
+const percpu = hal.percpu;
+const idt = hal.trap;
+const cpu_sec = hal.sec;
+const spinlock = @import("sync/spinlock.zig");
 const pmm = @import("mm/pmm.zig");
 const vmm = @import("mm/vmm.zig");
+const vma = @import("mm/vma.zig");
+const kstack = @import("mm/kstack.zig");
+const fault = @import("mm/fault.zig");
+const tlb = @import("mm/tlb.zig");
 const heap = @import("mm/heap.zig");
-const syscall_arch = @import("arch/x86_64/syscall.zig");
+const dma = @import("mm/dma.zig");
+const syscall_arch = hal.syscall;
 const timer = @import("drivers/timer.zig");
+const stream = @import("io/stream.zig");
+const fs_ops = @import("fs/ops.zig");
 const vfs = @import("fs/vfs.zig");
+const blk_cache = @import("fs/blk_cache.zig");
+const ext2 = @import("fs/ext2.zig");
+const fuse = @import("fs/fuse.zig");
+const virtiofs = @import("fs/virtiofs.zig");
 const cpio = @import("fs/cpio.zig");
 const pipe_mod = @import("fs/pipe.zig");
 const procfs = @import("fs/procfs.zig");
+const sysfs = @import("fs/sysfs.zig");
 const tty = @import("drivers/tty.zig");
+const pty = @import("drivers/pty.zig");
+const chacha20 = @import("crypto/chacha20.zig");
 const socket = @import("net/socket.zig");
 const epoll = @import("fs/epoll.zig");
+const eventfd = @import("fs/eventfd.zig");
+const timerfd = @import("fs/timerfd.zig");
+const signalfd = @import("fs/signalfd.zig");
 const elf = @import("proc/elf.zig");
 const task = @import("proc/task.zig");
+const sched = @import("proc/sched.zig");
+const uaccess = @import("mm/uaccess.zig");
+const linux_personality = @import("personality/linux/mod.zig");
 const dispatch = @import("syscall/dispatch.zig");
+const pci = @import("drivers/pci.zig");
+const virtio_pci = @import("drivers/virtio_pci.zig");
+const virtqueue = @import("drivers/virtqueue.zig");
 const virtio_blk = @import("drivers/virtio_blk.zig");
 const virtio_net = @import("drivers/virtio_net.zig");
+const virtio_fs = @import("drivers/virtio_fs.zig");
+const pktbuf = @import("net/pktbuf.zig");
+const route = @import("net/route.zig");
+const dhcp = @import("net/dhcp.zig");
+const tcp = @import("net/tcp.zig");
 const netstack = @import("net/netstack.zig");
 const signal = @import("proc/signal.zig");
-const apic = @import("arch/x86_64/apic.zig");
+const apic = hal.smp;
+const sec_domain = @import("security/domain.zig");
+const sec_ns = @import("security/ns.zig");
+const sec_policy = @import("security/policy.zig");
+const sys_sec = @import("personality/linux/sys_sec.zig");
+const uring = @import("io/uring.zig");
+const unwind = @import("debug/unwind.zig");
+const sys_uring = @import("personality/linux/sys_uring.zig");
 
 // Embedded initramfs archive provided via build system (.cache/initramfs.cpio)
 const initramfs = @import("initramfs");
@@ -36,12 +74,57 @@ const init_test_elf: []const u8 = init_test.data;
 const task_config = @import("task_config");
 
 comptime {
+    hal.validateBackend(hal.x86_64);
+    hal.validateBackend(hal.aarch64);
+    std.testing.refAllDecls(hal);
+    std.testing.refAllDecls(percpu);
+    std.testing.refAllDecls(spinlock);
     std.testing.refAllDecls(idt);
+    std.testing.refAllDecls(hal.x86_64.extable);
+    std.testing.refAllDecls(cpu_sec);
     std.testing.refAllDecls(vmm);
+    std.testing.refAllDecls(vma);
+    std.testing.refAllDecls(kstack);
+    std.testing.refAllDecls(fault);
+    std.testing.refAllDecls(tlb);
     std.testing.refAllDecls(heap);
+    std.testing.refAllDecls(dma);
+    std.testing.refAllDecls(uaccess);
+    std.testing.refAllDecls(stream);
+    std.testing.refAllDecls(fs_ops);
+    std.testing.refAllDecls(blk_cache);
+    std.testing.refAllDecls(ext2);
+    std.testing.refAllDecls(fuse);
+    std.testing.refAllDecls(virtiofs);
+    std.testing.refAllDecls(virtio_fs);
+    std.testing.refAllDecls(pktbuf);
+    std.testing.refAllDecls(route);
+    std.testing.refAllDecls(dhcp);
+    std.testing.refAllDecls(tcp);
+    std.testing.refAllDecls(virtio_net);
+    std.testing.refAllDecls(netstack);
     std.testing.refAllDecls(syscall_arch);
+    std.testing.refAllDecls(pci);
+    std.testing.refAllDecls(virtio_pci);
+    std.testing.refAllDecls(virtqueue);
+    std.testing.refAllDecls(linux_personality);
     std.testing.refAllDecls(dispatch);
     std.testing.refAllDecls(signal);
+    std.testing.refAllDecls(sched);
+    std.testing.refAllDecls(epoll);
+    std.testing.refAllDecls(eventfd);
+    std.testing.refAllDecls(timerfd);
+    std.testing.refAllDecls(signalfd);
+    std.testing.refAllDecls(sec_domain);
+    std.testing.refAllDecls(sec_ns);
+    std.testing.refAllDecls(sec_policy);
+    std.testing.refAllDecls(sys_sec);
+    std.testing.refAllDecls(uring);
+    std.testing.refAllDecls(unwind);
+    std.testing.refAllDecls(sys_uring);
+    std.testing.refAllDecls(pty);
+    std.testing.refAllDecls(chacha20);
+    std.testing.refAllDecls(sysfs);
 }
 
 pub const TaskId = enum {
@@ -65,6 +148,25 @@ pub const TaskId = enum {
     TASK_018,
     TASK_019,
     TASK_020,
+    TASK_021,
+    TASK_022,
+    TASK_023,
+    TASK_024,
+    TASK_025,
+    TASK_026,
+    TASK_027,
+    TASK_028,
+    TASK_029,
+    TASK_030,
+    TASK_031,
+    TASK_032,
+    TASK_033,
+    TASK_034,
+    TASK_035,
+    TASK_036,
+    TASK_037,
+    TASK_038,
+    TASK_039,
 
     pub fn toSlice(self: TaskId) []const u8 {
         return switch (self) {
@@ -88,15 +190,35 @@ pub const TaskId = enum {
             .TASK_018 => "TASK-018",
             .TASK_019 => "TASK-019",
             .TASK_020 => "TASK-020",
+            .TASK_021 => "TASK-021",
+            .TASK_022 => "TASK-022",
+            .TASK_023 => "TASK-023",
+            .TASK_024 => "TASK-024",
+            .TASK_025 => "TASK-025",
+            .TASK_026 => "TASK-026",
+            .TASK_027 => "TASK-027",
+            .TASK_028 => "TASK-028",
+            .TASK_029 => "TASK-029",
+            .TASK_030 => "TASK-030",
+            .TASK_031 => "TASK-031",
+            .TASK_032 => "TASK-032",
+            .TASK_033 => "TASK-033",
+            .TASK_034 => "TASK-034",
+            .TASK_035 => "TASK-035",
+            .TASK_036 => "TASK-036",
+            .TASK_037 => "TASK-037",
+            .TASK_038 => "TASK-038",
+            .TASK_039 => "TASK-039",
         };
     }
 
     pub fn parse(s: []const u8) ?TaskId {
-        inline for (std.meta.fields(TaskId)) |field| {
-            if (std.mem.eql(u8, s, field.name)) {
-                return @enumFromInt(field.value);
+        const info = @typeInfo(TaskId).@"enum";
+        inline for (info.field_names, info.field_values) |name, val| {
+            if (std.mem.eql(u8, s, name)) {
+                return @enumFromInt(val);
             }
-            const enum_val: TaskId = @enumFromInt(field.value);
+            const enum_val: TaskId = @enumFromInt(val);
             if (std.mem.eql(u8, s, enum_val.toSlice())) {
                 return enum_val;
             }
@@ -108,10 +230,15 @@ pub const TaskId = enum {
 /// Active milestone target. Configured via build option -Dtask=<TASK-0XX> (defaults to TASK-005):
 pub const CURRENT_TASK: TaskId = TaskId.parse(task_config.task) orelse .TASK_005;
 
-pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
-    serial.print("\n[TINUX_PANIC] {s}\n", .{msg});
+fn tinuxPanic(msg: []const u8, ret_addr: ?usize) noreturn {
+    @branchHint(.cold);
+    const ra = ret_addr orelse @returnAddress();
+    serial.printRaw("\n[TINUX_PANIC] {s} (ra=0x{x})\n", .{ msg, ra });
+    unwind.printBacktraceRaw(unwind.currentRbp(), ra);
     io.qemuExitFailure();
 }
+
+pub const panic = std.debug.FullPanic(tinuxPanic);
 
 fn runTask001() noreturn {
     serial.writeString("[TINUX_BOOT] Zig x86_64 Kernel Initialized\n");
@@ -123,12 +250,12 @@ fn runTask001() noreturn {
 fn runTask002() noreturn {
     serial.init();
     serial.writeString("[TINUX_TEST] START: TASK-002\n");
-    gdt.init();
+    hal.platform.initEarlyDescriptors();
     serial.writeString("[TINUX_GDT] GDT & TSS loaded\n");
-    idt.init();
+    hal.platform.initInterruptTable();
     serial.writeString("[TINUX_IDT] IDT loaded\n");
-    asm volatile ("int3");
-    std.debug.assert(idt.breakpoint_hit_count == 1);
+    hal.cpu.debugBreak();
+    std.debug.assert(idt.breakpointHitCount() == 1);
     pmm.init();
     std.debug.assert(pmm.getFreePageCount() >= 30000);
     const p1 = pmm.allocZeroedPage().?;
@@ -145,8 +272,8 @@ fn runTask003() noreturn {
     serial.init();
     serial.writeString("[TINUX_TEST] START: TASK-003\n");
 
-    gdt.init();
-    idt.init();
+    hal.platform.initEarlyDescriptors();
+    hal.platform.initInterruptTable();
     pmm.init();
 
     vmm.init();
@@ -281,14 +408,15 @@ fn runTask004() noreturn {
     serial.init();
     serial.writeString("[TINUX_TEST] START: TASK-004\n");
 
-    gdt.init();
-    idt.init();
+    hal.platform.initEarlyDescriptors();
+    hal.platform.initInterruptTable();
     // Mask legacy 8259A PIC interrupts until remapped in TASK-010
-    io.outb(0x21, 0xFF);
-    io.outb(0xA1, 0xFF);
+    hal.platform.maskLegacyPic();
     pmm.init();
     vmm.init();
     heap.init();
+    vma.init();
+    task.init();
     syscall_arch.init();
     serial.writeString("[TINUX_SYSCALL] MSRs initialized\n");
 
@@ -301,7 +429,7 @@ fn runTask004() noreturn {
     std.debug.assert(vmm.mapPage(kpml4, code_vaddr, code_phys, vmm.PTE_PRESENT | vmm.PTE_WRITABLE | vmm.PTE_USER));
 
     // Copy user test payload into code page
-    const code_dst = @as([*]u8, @ptrFromInt(code_phys))[0..USER_TEST_PAYLOAD.len];
+    const code_dst = @as([*]u8, @ptrFromInt(vmm.physToKernelVirt(code_phys)))[0..USER_TEST_PAYLOAD.len];
     @memcpy(code_dst, &USER_TEST_PAYLOAD);
 
     // Map 2 user stack pages at 0x0080_0000 and 0x0080_1000 (8 KiB)
@@ -320,14 +448,15 @@ fn runTask005() noreturn {
     serial.init();
     serial.writeString("[TINUX_TEST] START: TASK-005\n");
 
-    gdt.init();
-    idt.init();
+    hal.platform.initEarlyDescriptors();
+    hal.platform.initInterruptTable();
     // Mask legacy 8259A PIC interrupts until remapped in TASK-010
-    io.outb(0x21, 0xFF);
-    io.outb(0xA1, 0xFF);
+    hal.platform.maskLegacyPic();
     pmm.init();
     vmm.init();
     heap.init();
+    vma.init();
+    task.init();
     syscall_arch.init();
 
     dispatch.setCurrentTestName("TASK-005");
@@ -347,49 +476,111 @@ fn runTask005() noreturn {
 }
 
 fn runFullKernel(target_task: TaskId) noreturn {
+    hal.setBootInfo(.{ .arch = hal.current_arch });
     serial.print("[TINUX_TEST] START: {s}\n", .{target_task.toSlice()});
 
-    gdt.init();
+    hal.platform.initEarlyDescriptors();
     serial.writeString("[TINUX_GDT] GDT and 64-bit TSS loaded\n");
 
-    idt.init();
+    hal.platform.initInterruptTable();
     serial.writeString("[TINUX_IDT] IDT loaded (vectors 0..31)\n");
 
     pmm.init();
     vmm.init();
-    serial.writeString("[TINUX_VMM] 4-level page table manager & CR3 switch verified\n");
-
     heap.init();
+    vma.init();
+    task.init();
+    serial.writeString("[TINUX_VMM] 4-level page table manager & CR3 switch verified\n");
     serial.writeString("[TINUX_HEAP] std.mem.Allocator kernel heap & coalescing verified\n");
 
     if (@intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_020)) {
-        const cpus = apic.initAndBootSmp(2);
-        serial.print("[TINUX_APIC] Local APIC & IOAPIC initialized ({d} CPUs online, IOAPIC redir={d})\n", .{ cpus, apic.getIoapicRedirCount() });
+        const cpus = apic.initAndBoot(2);
+        serial.print("[TINUX_APIC] Local APIC & IOAPIC initialized ({d} CPUs online, IOAPIC redir={d})\n", .{ cpus, apic.getIrqRedirCount() });
+    }
+    if (@intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_039)) {
+        serial.print(
+            "[TINUX_HAL] Architecture HAL initialized (arch={s}, cpus={d}, page_size={d}, irq={s})\n",
+            .{ hal.arch_name, @max(apic.getOnlineCpuCount(), 1), hal.PAGE_SIZE, hal.irq_controller_name },
+        );
+    }
+    if (@intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_034)) {
+        cpu_sec.runKernelSecuritySelfTests();
+        const st = cpu_sec.getSelfTestResults();
+        serial.print(
+            "[TINUX_SEC] Hardware hardening active (wp={d}, nxe={d}, smep={d}, smap={d}, cpus={d}, wx_err={d})\n",
+            .{
+                @intFromBool(cpu_sec.isWpEnabled()),
+                @intFromBool(cpu_sec.isNxeEnabled()),
+                @intFromBool(cpu_sec.isSmepEnabled()),
+                @intFromBool(cpu_sec.isSmapEnabled()),
+                cpu_sec.hardenedCpuCount(),
+                st.kernel_wx_violations,
+            },
+        );
+    }
+    if (@intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_036)) {
+        unwind.runKernelUnwindSelfTest();
+        const us = unwind.getSelfTestSnapshot();
+        serial.print(
+            "[TINUX_UNWIND] Stack unwinder active (passed={d}, frames={d}, eh_bytes={d}, cies={d}, fdes={d})\n",
+            .{
+                @intFromBool(us.passed),
+                us.frame_count,
+                us.eh_summary.bytes,
+                us.eh_summary.cie_count,
+                us.eh_summary.fde_count,
+            },
+        );
+    }
+    sched.init(@intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_026));
+    if (sched.isSmpEnabled()) {
+        percpu.current().sched_stack_top = sched.getSchedStackTop(0);
+        serial.print("[TINUX_SCHED] Per-CPU SMP runqueues enabled ({d} CPUs online)\n", .{ apic.getOnlineCpuCount() });
     }
 
     syscall_arch.init();
     serial.writeString("[TINUX_SYSCALL] MSRs (EFER.SCE, STAR, LSTAR, FMASK) configured\n");
 
-    timer.init();
-    serial.writeString("[TINUX_TIMER] 8259A PIC & 8254 PIT (100Hz) initialized\n");
+    if (@intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_025)) {
+        timer.remapAndMaskLegacyPic();
+        apic.enableInterruptControllerRouting();
+        apic.calibrateAndStartTimer(timer.HZ);
+        serial.print("[TINUX_LAPIC] IOAPIC GSI 4 -> vec 36, LAPIC timer calibrated (init={d}, {d}Hz)\n", .{ apic.getTimerInitialCount(), timer.HZ });
+    } else {
+        timer.init();
+        serial.writeString("[TINUX_TIMER] 8259A PIC & 8254 PIT (100Hz) initialized\n");
+    }
 
     vfs.init();
     pipe_mod.init();
     _ = virtio_blk.init();
     _ = virtio_net.init();
+    _ = virtio_fs.init();
     netstack.init();
     procfs.initAndRegister();
+    sysfs.initAndRegister();
 
+    chacha20.init();
+    pty.init();
     tty.init();
     serial.writeString("[TINUX_TTY] 16550A UART IRQ4 & POSIX line discipline initialized\n");
 
     socket.init();
     epoll.init();
+    uring.init();
+    eventfd.init();
+    timerfd.init();
+    signalfd.init();
 
     // Unpack CPIO archive
     if (initramfs_archive.len > 0) {
         const unpacked = cpio.unpackInitramfs(initramfs_archive);
         serial.print("[TINUX_VFS] Unpacked {d} nodes from initramfs.cpio\n", .{unpacked});
+    }
+
+    if (@intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_031) and virtio_net.isReady()) {
+        _ = netstack.runDhcpClient();
+        procfs.refreshDynamicNodes();
     }
 
     dispatch.setCurrentTestName(target_task.toSlice());
@@ -398,36 +589,42 @@ fn runFullKernel(target_task: TaskId) noreturn {
     var init_binary_data: ?[]const u8 = null;
     var init_binary_name: []const u8 = "bin/sh";
 
-    if (vfs.lookup("bin/sh")) |idx| {
+    if (vfs.lookupFollowSymlinks("bin/sh", true) catch null) |idx| {
         init_binary_data = vfs.getNode(idx).slice();
         init_binary_name = "/bin/sh";
-    } else if (vfs.lookup("bin/busybox")) |idx| {
+    } else if (vfs.lookupFollowSymlinks("bin/busybox", true) catch null) |idx| {
         init_binary_data = vfs.getNode(idx).slice();
         init_binary_name = "/bin/busybox";
     }
 
     if (init_binary_data) |raw_elf| {
-        const pid1_pml4 = vmm.createFreshUserPml4() orelse @panic("Failed to allocate PID 1 PML4");
+        const pid1_as_idx = vma.createFresh() orelse @panic("Failed to allocate PID 1 AddressSpace");
+        const pid1_as = vma.get(pid1_as_idx).?;
         const is_interactive = @intFromEnum(target_task) >= @intFromEnum(TaskId.TASK_012);
         if (is_interactive) {
             const argv = [_][]const u8{ "/bin/sh" };
-            const envp = [_][]const u8{ "PATH=/bin", "HOME=/", "TERM=vt100" };
-            const loaded = elf.loadStaticElfWithArgs(pid1_pml4, raw_elf, &argv, &envp) catch |err| {
+            const envp = [_][]const u8{ "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/", "TERM=vt100" };
+            const loaded = elf.loadStaticElfWithArgsIntoAs(pid1_as, raw_elf, &argv, &envp) catch |err| {
                 serial.print("ELF load error: {}\n", .{err});
                 @panic("Failed to load init ELF binary");
             };
-            const pid1_task = task.initPid1(pid1_pml4, loaded.initial_brk, "/bin/sh");
+            const pid1_task = task.initPid1(pid1_as.pml4_phys, loaded.initial_brk, "/bin/sh");
             pid1_task.setCmdline(&argv);
+            if (sched.isSmpEnabled()) {
+                pid1_task.on_cpu.store(0, .release);
+                pid1_task.last_cpu = 0;
+                apic.releaseApsIntoScheduler(&sched.apIdleLoop);
+            }
             serial.writeString("[TINUX_INIT] Spawning interactive shell PID 1 (/bin/sh)...\n");
             syscall_arch.enterUserMode(loaded.entry_rip, loaded.user_rsp);
         } else {
             const argv = [_][]const u8{ init_binary_name, "/etc/rc.sh" };
             const envp = [_][]const u8{ "PATH=/bin", "HOME=/", "TERM=vt100" };
-            const loaded = elf.loadStaticElfWithArgs(pid1_pml4, raw_elf, &argv, &envp) catch |err| {
+            const loaded = elf.loadStaticElfWithArgsIntoAs(pid1_as, raw_elf, &argv, &envp) catch |err| {
                 serial.print("ELF load error: {}\n", .{err});
                 @panic("Failed to load init ELF binary");
             };
-            const pid1_task = task.initPid1(pid1_pml4, loaded.initial_brk, init_binary_name);
+            const pid1_task = task.initPid1(pid1_as.pml4_phys, loaded.initial_brk, init_binary_name);
             pid1_task.setCmdline(&argv);
             serial.print("[TINUX_INIT] Spawning PID 1 ({s} /etc/rc.sh)...\n", .{init_binary_name});
             syscall_arch.enterUserMode(loaded.entry_rip, loaded.user_rsp);
@@ -438,11 +635,11 @@ fn runFullKernel(target_task: TaskId) noreturn {
     }
 
     while (true) {
-        asm volatile ("hlt");
+        hal.cpu.halt();
     }
 }
 
-export fn kmain() callconv(.C) noreturn {
+export fn kmain() callconv(.c) noreturn {
     serial.init();
 
     switch (CURRENT_TASK) {
