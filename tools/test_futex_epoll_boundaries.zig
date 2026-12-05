@@ -45,10 +45,10 @@ pub const EpollItem = struct {
 pub const EpollInstance = struct {
     in_use: bool = false,
     ref_count: usize = 0,
-    items: [MAX_EPOLL_ITEMS]EpollItem = [_]EpollItem{.{}} ** MAX_EPOLL_ITEMS,
+    items: [MAX_EPOLL_ITEMS]EpollItem = @splat(.{}),
 };
 
-pub var epoll_instances: [MAX_EPOLL_INSTANCES]EpollInstance = [_]EpollInstance{.{}} ** MAX_EPOLL_INSTANCES;
+pub var epoll_instances: [MAX_EPOLL_INSTANCES]EpollInstance = @splat(.{});
 
 pub fn epollInit() void {
     for (&epoll_instances) |*inst| inst.* = .{};
@@ -186,7 +186,7 @@ pub const MockTask = struct {
     wait_futex_paddr: usize = 0,
 };
 
-pub var mock_tasks: [16]MockTask = [_]MockTask{.{}} ** 16;
+pub var mock_tasks: [16]MockTask = @splat(.{});
 
 pub fn wakeByPaddr(paddr: usize, max_wake: usize) usize {
     var woken: usize = 0;

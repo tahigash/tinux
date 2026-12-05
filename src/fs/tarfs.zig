@@ -4,7 +4,7 @@ const virtio_blk = @import("../drivers/virtio_blk.zig");
 const Errno = @import("../uapi/errno.zig").Errno;
 
 var is_mounted: bool = false;
-var mount_prefix_buf: [64]u8 = [_]u8{ 'm', 'n', 't' } ++ [_]u8{0} ** 61;
+var mount_prefix_buf: [64]u8 = [_]u8{ 'm', 'n', 't' } ++ @as([61]u8, @splat(0));
 var mount_prefix_len: usize = 3;
 
 pub fn isMounted() bool {
@@ -107,6 +107,7 @@ pub fn mountFromDisk(target_canonical: []const u8) Errno!usize {
     }
 
     is_mounted = true;
+    vfs.mountTable().mount(vfs.activeAllocator(), norm_target, "tarfs", &vfs.TARFS_VFS_OPS, null) catch {};
     return loaded_files;
 }
 
@@ -116,7 +117,7 @@ pub fn syncToDisk() Errno!void {
     var sector: u64 = 0;
     const prefix = mountPrefix();
 
-    for (0..vfs.MAX_VFS_NODES) |i| {
+    for (0..vfs.nodeCount()) |i| {
         const node = vfs.getNodeSlot(i);
         if (!node.in_use) continue;
 
@@ -125,7 +126,7 @@ pub fn syncToDisk() Errno!void {
             const rel_name = n_name[prefix.len + 1 ..];
             if (rel_name.len == 0) continue;
 
-            var hdr: [512]u8 = [_]u8{0} ** 512;
+            var hdr: [512]u8 = @splat(0);
             const is_dir = node.isDir();
 
             if (is_dir) {
@@ -195,7 +196,7 @@ pub fn syncToDisk() Errno!void {
         }
     }
 
-    var zero_buf: [512]u8 = [_]u8{0} ** 512;
+    var zero_buf: [512]u8 = @splat(0);
     if (!virtio_blk.rwSector(sector, &zero_buf, true)) return Errno.EIO;
     sector += 1;
     if (!virtio_blk.rwSector(sector, &zero_buf, true)) return Errno.EIO;

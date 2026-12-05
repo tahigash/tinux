@@ -5,7 +5,7 @@ pub inline fn outb(port: u16, val: u8) void {
         :
         : [val] "{al}" (val),
           [port] "{dx}" (port),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
@@ -13,7 +13,7 @@ pub inline fn inb(port: u16) u8 {
     return asm volatile ("inb %[port], %[ret]"
         : [ret] "={al}" (-> u8),
         : [port] "{dx}" (port),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
@@ -22,7 +22,7 @@ pub inline fn outw(port: u16, val: u16) void {
         :
         : [val] "{ax}" (val),
           [port] "{dx}" (port),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
@@ -30,7 +30,7 @@ pub inline fn inw(port: u16) u16 {
     return asm volatile ("inw %[port], %[ret]"
         : [ret] "={ax}" (-> u16),
         : [port] "{dx}" (port),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
@@ -39,7 +39,7 @@ pub inline fn outl(port: u16, val: u32) void {
         :
         : [val] "{eax}" (val),
           [port] "{dx}" (port),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
@@ -47,12 +47,30 @@ pub inline fn inl(port: u16) u32 {
     return asm volatile ("inl %[port], %[ret]"
         : [ret] "={eax}" (-> u32),
         : [port] "{dx}" (port),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
 pub inline fn ioWait() void {
     outb(0x80, 0);
+}
+
+pub inline fn cpuRelax() void {
+    asm volatile ("pause");
+}
+
+pub inline fn readTsc() u64 {
+    var low: u32 = undefined;
+    var high: u32 = undefined;
+    asm volatile (
+        \\ lfence
+        \\ rdtsc
+        : [low] "={eax}" (low),
+          [high] "={edx}" (high),
+        :
+        : .{ .memory = true }
+    );
+    return (@as(u64, high) << 32) | @as(u64, low);
 }
 
 pub const QemuExitCode = enum(u8) {

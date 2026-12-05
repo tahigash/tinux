@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call testMain
@@ -15,7 +15,7 @@ inline fn sys0(n: usize) isize {
     return asm volatile ("syscall"
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -24,7 +24,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -34,7 +34,7 @@ inline fn sys2(n: usize, a1: usize, a2: usize) isize {
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -45,7 +45,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -57,7 +57,7 @@ inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
           [d] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -130,7 +130,7 @@ fn fail(code: usize, msg: []const u8) noreturn {
     unreachable;
 }
 
-pub export fn testMain() callconv(.C) noreturn {
+pub export fn testMain() callconv(.c) noreturn {
     print("\n[ADVERSARIAL_TEST] START: TASK-009 Writable Tmpfs & VFS Semantics Suite\n");
 
     // =========================================================================
@@ -270,12 +270,12 @@ pub export fn testMain() callconv(.C) noreturn {
     // 2.3 Partial overflow check: seek to 65530 (6 bytes remaining) and attempt writing 10 bytes
     // Kernel contract: if offset + count > MAX_FILE_SIZE, returns -ENOSPC without partial write corruption
     _ = sys3(SYS_LSEEK, ufd_max, 65530, SEEK_SET);
-    const ten_bytes: [10]u8 = [_]u8{0xAA} ** 10;
+    const ten_bytes: [10]u8 = @splat(0xAA);
     const wr_partial = sys3(SYS_WRITE, ufd_max, @intFromPtr(&ten_bytes), 10);
     if (wr_partial != ENOSPC) fail(206, "Writing 10 bytes at offset 65530 did not return -ENOSPC (-28)");
 
     // 2.4 Verify valid write within limit still works: seek to 65530 and write exactly 6 bytes (reaches 65536)
-    const six_bytes: [6]u8 = [_]u8{0x77} ** 6;
+    const six_bytes: [6]u8 = @splat(0x77);
     const wr_valid_boundary = sys3(SYS_WRITE, ufd_max, @intFromPtr(&six_bytes), 6);
     if (wr_valid_boundary != 6) fail(207, "Writing exactly up to boundary 65536 failed");
 
@@ -385,7 +385,7 @@ pub export fn testMain() callconv(.C) noreturn {
     if (fd_dents < 0) fail(505, "Failed to open dents_test dir");
     const ufd_dents: usize = @intCast(fd_dents);
 
-    var dents_buf: [1024]u8 = [_]u8{0} ** 1024;
+    var dents_buf: [1024]u8 = @splat(0);
     const nread = sys3(SYS_GETDENTS64, ufd_dents, @intFromPtr(&dents_buf), dents_buf.len);
     if (nread <= 0) fail(506, "getdents64 returned <= 0");
 

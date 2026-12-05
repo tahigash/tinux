@@ -2,12 +2,13 @@
 
 > **Instructions for Builder Agent (Autonomous AI Builder):**
 > 1. Find the first task below marked `[ ]`.
-> 2. Read its corresponding specification in `docs/specs/SPEC_TASK_0XX.md`.
-> 3. Implement the code and run `./scripts/verify_qemu.sh TASK-0XX`.
-> 4. When and only when `verify_qemu.sh` exits with `0` (`PASS`), update `[ ]` to `[x]`, commit all changes, and proceed to the next milestone.
-> 5. If verification fails 3 consecutive times, stop immediately and write `ESCALATION_REPORT.md`.
+> 2. For Phase 2+ tasks (`TASK-021`+), verify the design document(s) under `docs/architecture/*.md` are created/updated and pass `./scripts/check_specs.sh` BEFORE coding.
+> 3. Read the corresponding specification in `docs/specs/SPEC_TASK_0XX.md`.
+> 4. Implement original from-scratch code and run `./scripts/verify_qemu.sh TASK-0XX` (plus `zig build test` in Phase 2+).
+> 5. When and only when all checks exit with `0` (`PASS`), update `[ ]` to `[x]`, commit all changes, and proceed to the next milestone.
+> 6. If verification fails 3 consecutive times, stop immediately and write `ESCALATION_REPORT.md`.
 
-## Milestone Checklist
+## Phase 1 Milestone Checklist (Completed: TASK-001..TASK-020)
 
 - [x] **TASK-001**: `docs/specs/SPEC_TASK_001.md`: x86_64 Minimal Boot (Xen PVH), COM1 Serial Console & QEMU Auto-Verification Harness
 - [x] **TASK-002**: `docs/specs/SPEC_TASK_002.md`: GDT/TSS Reconstruction, IDT Exception Handlers (176B TrapFrame), and Bitmap PMM
@@ -29,3 +30,39 @@
 - [x] **TASK-018**: `docs/specs/SPEC_TASK_018.md`: User-Space Signal Delivery, Signal Trampoline, and `rt_sigreturn`
 - [x] **TASK-019**: `docs/specs/SPEC_TASK_019.md`: UDP/IPv4 Socket Stack (`SOCK_DGRAM`), `/proc/net/udp`, and DNS Resolver
 - [x] **TASK-020**: `docs/specs/SPEC_TASK_020.md`: Local APIC / IOAPIC Initialization, SMP Multi-Core Boot (`-smp 2`)
+
+## Phase 2 Milestone Checklist (TASK-021..TASK-040)
+
+> See [docs/ROADMAP_PHASE2.md](docs/ROADMAP_PHASE2.md) and [docs/architecture/PHASE2_ARCHITECTURE.md](docs/architecture/PHASE2_ARCHITECTURE.md).
+
+### Stage A -- Toolchain & Architectural Foundation (`TASK-021`..`TASK-024`)
+- [x] **TASK-021**: `docs/specs/SPEC_TASK_021.md` (Design Doc: `docs/architecture/PHASE2_ARCHITECTURE.md`): Zig `0.17.1` Toolchain Migration, Configurer/Maker-Safe `build.zig`, `zig build test`, CI Upgrade, and Regression Refresh
+- [x] **TASK-022**: `docs/specs/SPEC_TASK_022.md` (Design Doc: `docs/architecture/SYSCALL_ABI.md`, `docs/architecture/PHASE2_ARCHITECTURE.md`): Framekernel TCB/`uaccess` Boundary & Modular Linux Personality Split
+- [x] **TASK-023**: `docs/specs/SPEC_TASK_023.md` (Design Doc: `docs/architecture/PAGE_TABLE_LAYOUT.md`, `docs/architecture/INTERRUPT_MAP.md`): Dynamic PMM (PVH Memmap + Refcounts), Canonical Higher-Half HHDM, VMA Table, CoW `fork`, Demand Paging & `#PF` -> `SIGSEGV`
+- [x] **TASK-024**: `docs/specs/SPEC_TASK_024.md` (Design Doc: `docs/architecture/VFS_SPECIFICATION.md`): Polymorphic `VfsOps`/`FileOps`, `std.Io`-Style Explicit-Buffer Streaming & Dynamic Task/VFS Capacity
+
+### Stage B -- True SMP Scheduling & Core POSIX Runtime (`TASK-025`..`TASK-027`)
+- [x] **TASK-025**: `docs/specs/SPEC_TASK_025.md` (Design Doc: `docs/architecture/SMP_SCHEDULER.md`, `docs/architecture/INTERRUPT_MAP.md`): Per-CPU State (`GS_BASE`), Ticket Spinlocks, IOAPIC Routing & APIC Timer Preemption
+- [x] **TASK-026**: `docs/specs/SPEC_TASK_026.md` (Design Doc: `docs/architecture/SMP_SCHEDULER.md`): Preemptive Multi-Core SMP Scheduler, IPI Reschedule, Cross-CPU TLB Shootdown & Real `sched_setaffinity`
+- [x] **TASK-027**: `docs/specs/SPEC_TASK_027.md` (Design Doc: `docs/architecture/SYSCALL_ABI.md`): `eventfd2`, `timerfd_*`, `signalfd4` & Full `poll`/`ppoll`/`epoll` Integration
+
+### Stage C -- Production Storage & Host-Shared Filesystems (`TASK-028`..`TASK-030`)
+- [x] **TASK-028**: `docs/specs/SPEC_TASK_028.md` (Design Doc: `docs/architecture/STORAGE_VIRTIO_EXT2_FS.md`): Modern VirtIO 1.0 PCI Transport, IRQ Virtqueues & Unified DMA Allocator
+- [x] **TASK-029**: `docs/specs/SPEC_TASK_029.md` (Design Doc: `docs/architecture/STORAGE_VIRTIO_EXT2_FS.md`): Original Persistent Read/Write `ext2` Filesystem & Block Buffer Cache
+- [x] **TASK-030**: `docs/specs/SPEC_TASK_030.md` (Design Doc: `docs/architecture/STORAGE_VIRTIO_EXT2_FS.md`, `docs/architecture/VFS_SPECIFICATION.md`): Unikraft-Inspired `virtio-fs` Driver (FUSE-over-Virtqueue Host Directory Sharing)
+
+### Stage D -- Real External TCP/IPv4 Networking (`TASK-031`..`TASK-033`)
+- [x] **TASK-031**: `docs/specs/SPEC_TASK_031.md` (Design Doc: `docs/architecture/NETWORK_TCP_STACK.md`): IRQ-Driven VirtIO-Net RX/TX, Packet Pool, IPv4 Routing & DHCPv4 Client
+- [x] **TASK-032**: `docs/specs/SPEC_TASK_032.md` (Design Doc: `docs/architecture/NETWORK_TCP_STACK.md`): Original RFC 9293 TCP/IPv4 State Machine (Handshake, Sliding Window, Retransmission & Congestion Control)
+- [x] **TASK-033**: `docs/specs/SPEC_TASK_033.md` (Design Doc: `docs/architecture/NETWORK_TCP_STACK.md`): Unified BSD Socket Layer over TCP/UDP/UNIX (`epoll`, Non-Blocking `connect`/`accept4` & Outbound HTTP)
+
+### Stage E -- Security, Isolation & Observability (`TASK-034`..`TASK-036`)
+- [x] **TASK-034**: `docs/specs/SPEC_TASK_034.md` (Design Doc: `docs/architecture/SECURITY_DOMAINS.md`, `docs/architecture/PAGE_TABLE_LAYOUT.md`): Hardware Hardening (SMEP, SMAP, `CR0.WP`, W^X `NX`, `uaccess` Fixup Table & Guard Pages)
+- [x] **TASK-035**: `docs/specs/SPEC_TASK_035.md` (Design Doc: `docs/architecture/SECURITY_DOMAINS.md`): Ginux/gVisor-Inspired Security Domains, Capability Bitsets, UTS/PID/Mount Namespaces & Syscall Policy Filter
+- [x] **TASK-036**: `docs/specs/SPEC_TASK_036.md` (Design Doc: `docs/architecture/ASYNC_IO_OBSERVABILITY.md`): `io_uring` Core Rings (`setup`/`enter`/`register`), Stack Unwinder & Per-CPU Syscall Profiler
+
+### Stage F -- Real-World Alpine/musl Parity & AArch64 Multi-Arch HAL (`TASK-037`..`TASK-040`)
+- [x] **TASK-037**: `docs/specs/SPEC_TASK_037.md` (Design Doc: `docs/architecture/VFS_SPECIFICATION.md`): Pseudoterminals (`/dev/ptmx`, `/dev/pts`), ChaCha20 `/dev/urandom` & Minimal `/sys`
+- [x] **TASK-038**: `docs/specs/SPEC_TASK_038.md` (Design Doc: `docs/architecture/PHASE2_ARCHITECTURE.md`): Hybrid Unmodified Linux/Alpine musl Workload Suite & Syscall Compatibility Matrix
+- [x] **TASK-039**: `docs/specs/SPEC_TASK_039.md` (Design Doc: `docs/architecture/HAL_AARCH64.md`, `docs/architecture/BOOT_FLOW.md`): Architecture HAL Extraction (`src/arch/hal.zig`)
+- [x] **TASK-040**: `docs/specs/SPEC_TASK_040.md` (Design Doc: `docs/architecture/HAL_AARCH64.md`): AArch64 QEMU `virt` Port (EL1 Boot, PL011 UART, GICv2, ARM Generic Timer, VirtIO-MMIO & `aarch64-linux-musl` Userland)

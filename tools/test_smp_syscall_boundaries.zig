@@ -41,7 +41,7 @@ test "Active CPU mask calculation for various CPU counts" {
 }
 
 test "sched_getaffinity buffer zeroing emulation" {
-    var buf: [128]u8 = [_]u8{0xFF} ** 128;
+    var buf: [128]u8 = @splat(0xFF);
     const active_mask: u64 = 0x03;
     const cpusetsize: usize = 128;
 

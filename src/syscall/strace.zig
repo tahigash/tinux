@@ -1,9 +1,9 @@
 const std = @import("std");
 const serial = @import("../drivers/serial.zig");
 const task = @import("../proc/task.zig");
-const syscall_arch = @import("../arch/x86_64/syscall.zig");
+const syscall_arch = @import("../arch/hal.zig").syscall;
 const SyscallFrame = syscall_arch.SyscallFrame;
-const dispatch = @import("dispatch.zig");
+const uaccess = @import("../mm/uaccess.zig");
 const errno_mod = @import("../uapi/errno.zig");
 
 pub const TraceLevel = enum(u8) {
@@ -65,15 +65,7 @@ pub fn formatStatus(buf: []u8) []const u8 {
 
 /// Safely reads a NUL-terminated string from user space for strace display
 fn previewUserString(user_ptr: usize, out_buf: *[64]u8) []const u8 {
-    if (user_ptr < 0x1000 or user_ptr >= 0x0000_8000_0000_0000) return "<bad-ptr>";
-    var len: usize = 0;
-    while (len < out_buf.len) : (len += 1) {
-        if (!dispatch.validateUserBuffer(user_ptr + len, 1)) break;
-        const b = @as(*const u8, @ptrFromInt(user_ptr + len)).*;
-        if (b == 0) break;
-        out_buf[len] = if (b >= 0x20 and b < 0x7F) b else '.';
-    }
-    return out_buf[0..len];
+    return uaccess.copyCStringPreview(user_ptr, out_buf);
 }
 
 /// Converts a negative kernel return value (-1 .. -4095) to its POSIX errno name
@@ -110,6 +102,7 @@ pub fn errnoSymbol(ret: isize) []const u8 {
         34 => "ERANGE",
         38 => "ENOSYS",
         39 => "ENOTEMPTY",
+        40 => "ELOOP",
         95 => "EOPNOTSUPP",
         97 => "EAFNOSUPPORT",
         98 => "EADDRINUSE",
@@ -160,6 +153,8 @@ pub fn syscallName(num: u64) []const u8 {
         43 => "accept",
         44 => "sendto",
         45 => "recvfrom",
+        46 => "sendmsg",
+        47 => "recvmsg",
         48 => "shutdown",
         49 => "bind",
         50 => "listen",
@@ -179,14 +174,26 @@ pub fn syscallName(num: u64) []const u8 {
         72 => "fcntl",
         74 => "fsync",
         75 => "fdatasync",
+        76 => "truncate",
+        77 => "ftruncate",
         79 => "getcwd",
         80 => "chdir",
+        81 => "fchdir",
+        82 => "rename",
         83 => "mkdir",
         84 => "rmdir",
         85 => "creat",
         87 => "unlink",
+        88 => "symlink",
         89 => "readlink",
+        90 => "chmod",
+        91 => "fchmod",
+        92 => "chown",
+        93 => "fchown",
+        94 => "lchown",
+        95 => "umask",
         96 => "gettimeofday",
+        99 => "sysinfo",
         102 => "getuid",
         104 => "getgid",
         107 => "geteuid",
@@ -196,12 +203,20 @@ pub fn syscallName(num: u64) []const u8 {
         111 => "getpgrp",
         112 => "setsid",
         121 => "getpgid",
+        124 => "getsid",
+        125 => "capget",
+        126 => "capset",
         131 => "sigaltstack",
+        137 => "statfs",
+        138 => "fstatfs",
         157 => "prctl",
         158 => "arch_prctl",
+        161 => "chroot",
         162 => "sync",
         165 => "mount",
         166 => "umount2",
+        170 => "sethostname",
+        171 => "setdomainname",
         186 => "gettid",
         200 => "tkill",
         202 => "futex",
@@ -219,23 +234,41 @@ pub fn syscallName(num: u64) []const u8 {
         234 => "tgkill",
         257 => "openat",
         258 => "mkdirat",
+        260 => "fchownat",
         262 => "newfstatat",
         263 => "unlinkat",
+        264 => "renameat",
+        266 => "symlinkat",
         267 => "readlinkat",
+        268 => "fchmodat",
         269 => "faccessat",
+        270 => "pselect6",
         271 => "ppoll",
+        272 => "unshare",
         273 => "set_robust_list",
         280 => "utimensat",
         281 => "epoll_pwait",
+        282 => "signalfd",
+        283 => "timerfd_create",
+        284 => "eventfd",
+        286 => "timerfd_settime",
+        287 => "timerfd_gettime",
         288 => "accept4",
+        289 => "signalfd4",
+        290 => "eventfd2",
         291 => "epoll_create1",
         292 => "dup3",
         293 => "pipe2",
         302 => "prlimit64",
         309 => "getcpu",
+        316 => "renameat2",
+        317 => "seccomp",
         318 => "getrandom",
         332 => "statx",
         334 => "rseq",
+        425 => "io_uring_setup",
+        426 => "io_uring_enter",
+        427 => "io_uring_register",
         435 => "clone3",
         436 => "close_range",
         439 => "faccessat2",

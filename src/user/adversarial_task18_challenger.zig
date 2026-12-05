@@ -61,14 +61,14 @@ pub const LinuxItimerval = extern struct {
     it_value_usec: i64 align(1) = 20_000, // 20ms
 };
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
     );
 }
 
-pub export fn sigRestorer() callconv(.Naked) noreturn {
+pub export fn sigRestorer() callconv(.naked) noreturn {
     asm volatile (
         \\ movq $15, %rax
         \\ syscall
@@ -76,23 +76,23 @@ pub export fn sigRestorer() callconv(.Naked) noreturn {
 }
 
 inline fn sys0(n: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys1(n: usize, a1: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys2(n: usize, a1: usize, a2: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 fn writeStr(s: []const u8) void {
@@ -153,9 +153,9 @@ var g_usr2_count: usize = 0;
 var g_alrm_count: usize = 0;
 var g_chld_count: usize = 0;
 
-export fn testSignalHandler(signum: usize) callconv(.C) void {
+export fn testSignalHandler(signum: usize) callconv(.c) void {
     // Check 16-byte stack alignment: (%rsp & 0xF) should be 0 inside function body
-    var local: [16]u8 align(16) = [_]u8{0} ** 16;
+    var local: [16]u8 align(16) = @splat(0);
     local[0] = @truncate(signum);
     if ((@intFromPtr(&local) & 0xF) != 0) {
         writeStr("[CHALLENGER_FATAL] Stack misaligned inside signal handler!\n");
@@ -174,7 +174,7 @@ export fn testSignalHandler(signum: usize) callconv(.C) void {
     }
 }
 
-export fn challengerMain() callconv(.C) noreturn {
+export fn challengerMain() callconv(.c) noreturn {
     writeStr("[CHALLENGER_M18] Starting adversarial tests for Milestone M18...\n");
 
     const default_act = KernelSigAction{

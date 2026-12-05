@@ -32,7 +32,7 @@ pub const SockAddrIn = extern struct {
     sin_family: u16 align(1) = 2, // AF_INET
     sin_port: u16 align(1) = 0,   // Big Endian
     sin_addr: u32 align(1) = 0x0100007F, // 127.0.0.1 (LE)
-    sin_zero: [8]u8 align(1) = [_]u8{0} ** 8,
+    sin_zero: [8]u8 align(1) = @splat(0),
 
     comptime {
         std.debug.assert(@sizeOf(SockAddrIn) == 16);

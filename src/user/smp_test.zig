@@ -1,5 +1,5 @@
 const std = @import("std");
-export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call smpTestMain
@@ -10,7 +10,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
@@ -20,7 +20,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 fn writeStdout(msg: []const u8) void {
@@ -30,7 +30,7 @@ fn failExit(code: usize) noreturn {
     _ = syscall1(231, code);
     unreachable;
 }
-export fn smpTestMain() callconv(.C) noreturn {
+export fn smpTestMain() callconv(.c) noreturn {
     // 1. Query online CPU affinity mask via sys_sched_getaffinity(204)
     var cpu_mask: u64 = 0;
     const aff_rc = syscall3(204, 0, @sizeOf(u64), @intFromPtr(&cpu_mask));

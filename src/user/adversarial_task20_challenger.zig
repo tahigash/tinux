@@ -35,7 +35,7 @@ pub const ENOENT: isize = -2;
 pub const LAPIC_BASE: usize = 0xFEE0_0000;
 pub const IOAPIC_BASE: usize = 0xFEC0_0000;
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
@@ -47,7 +47,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize)
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1)
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -58,7 +58,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3)
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -122,7 +122,7 @@ fn findSubstring(haystack: []const u8, needle: []const u8) ?usize {
     return null;
 }
 
-pub export fn challengerMain() callconv(.C) noreturn {
+pub export fn challengerMain() callconv(.c) noreturn {
     puts("\n====================================================================\n");
     puts("  TASK-020 Empirical Adversarial Multi-Core Challenge Suite\n");
     puts("====================================================================\n");
@@ -132,7 +132,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
     // Must return -EINVAL (-22) without crashing or mutating target buffer.
     // =========================================================================
     {
-        var canary_buf: [16]u8 = [_]u8{0x55} ** 16;
+        var canary_buf: [16]u8 = @splat(0x55);
         const ptr = @intFromPtr(&canary_buf);
 
         const rc0 = sys3(SYS_SCHED_GETAFFINITY, 0, 0, ptr);
@@ -195,7 +195,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
     // Must write 8-byte mask 0x03, zero remaining bytes, and return 8.
     // =========================================================================
     {
-        var buf16: [16]u8 = [_]u8{0xEE} ** 16;
+        var buf16: [16]u8 = @splat(0xEE);
         const rc16 = sys3(SYS_SCHED_GETAFFINITY, 0, 16, @intFromPtr(&buf16));
         assertEqual("sched_getaffinity(cpusetsize=16) rc", 8, rc16);
 
@@ -212,7 +212,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
         }
         assertEqual("sched_getaffinity(16) trailing bytes zeroed", 1, if (zero16) 1 else 0);
 
-        var buf128: [128]u8 = [_]u8{0xAA} ** 128;
+        var buf128: [128]u8 = @splat(0xAA);
         const rc128 = sys3(SYS_SCHED_GETAFFINITY, 0, 128, @intFromPtr(&buf128));
         assertEqual("sched_getaffinity(cpusetsize=128) rc", 8, rc128);
 
@@ -361,7 +361,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
         const fd = sys3(SYS_OPEN, @intFromPtr("/proc/cpuinfo\x00".ptr), O_RDONLY, 0);
         assertEqual("open(/proc/cpuinfo)", 1, if (fd >= 0) 1 else 0);
 
-        var cpuinfo_buf: [1024]u8 = [_]u8{0} ** 1024;
+        var cpuinfo_buf: [1024]u8 = @splat(0);
         const bytes_read = sys3(SYS_READ, @intCast(fd), @intFromPtr(&cpuinfo_buf), cpuinfo_buf.len);
         assertEqual("read(/proc/cpuinfo) > 100 bytes", 1, if (bytes_read > 100) 1 else 0);
         _ = sys1(SYS_CLOSE, @intCast(fd));
@@ -407,7 +407,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
         const fd = sys3(SYS_OPEN, @intFromPtr("/proc/stat\x00".ptr), O_RDONLY, 0);
         assertEqual("open(/proc/stat)", 1, if (fd >= 0) 1 else 0);
 
-        var stat_buf: [512]u8 = [_]u8{0} ** 512;
+        var stat_buf: [512]u8 = @splat(0);
         const bytes_read = sys3(SYS_READ, @intCast(fd), @intFromPtr(&stat_buf), stat_buf.len);
         assertEqual("read(/proc/stat) > 50 bytes", 1, if (bytes_read > 50) 1 else 0);
         _ = sys1(SYS_CLOSE, @intCast(fd));
@@ -479,7 +479,7 @@ pub export fn challengerMain() callconv(.C) noreturn {
         const fd_rd = sys3(SYS_OPEN, @intFromPtr(probe_path.ptr), O_RDONLY, 0);
         assertEqual("VFS read probe open after procfs stress", 1, if (fd_rd >= 0) 1 else 0);
 
-        var verify_buf: [32]u8 = [_]u8{0} ** 32;
+        var verify_buf: [32]u8 = @splat(0);
         const rd_bytes = sys3(SYS_READ, @intCast(fd_rd), @intFromPtr(&verify_buf), verify_buf.len);
         _ = sys1(SYS_CLOSE, @intCast(fd_rd));
         assertEqual("VFS read probe bytes read", @intCast(probe_msg.len), rd_bytes);

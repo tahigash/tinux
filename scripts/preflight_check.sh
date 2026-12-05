@@ -18,12 +18,12 @@ echo -e "${BOLD}================================================================
 # Auto-detect portable Zig if not already in PATH
 if ! command -v zig >/dev/null 2>&1; then
     for candidate_dir in \
-        "/c/Users/takashi/bin/zig-windows-x86_64-0.13.0" \
+        "/c/Users/takashi/bin/zig-x86_64-windows-0.17.1" \
         "/c/Users/takashi/bin" \
-        "$HOME/bin/zig-windows-x86_64-0.13.0" \
+        "$HOME/bin/zig-x86_64-windows-0.17.1" \
         "$HOME/bin" \
-        ".cache/toolchain/zig-windows-x86_64-0.13.0" \
-        ".cache/toolchain/zig-0.13.0" \
+        ".cache/toolchain/zig-x86_64-windows-0.17.1" \
+        ".cache/toolchain/zig-0.17.1" \
         "$HOME/.local/bin"; do
         if [[ -f "$candidate_dir/zig.exe" ]] || [[ -f "$candidate_dir/zig" ]]; then
             export PATH="$candidate_dir:$PATH"
@@ -105,12 +105,13 @@ if command -v zig >/dev/null 2>&1; then
     ok "Detected Zig version: $ZIG_VER"
     TMP_ZIG=$(mktemp /tmp/tinux_zig_probe_XXXXXX.zig)
     cat << 'EOF' > "$TMP_ZIG"
-export fn _start() callconv(.C) void {}
+pub export fn _start() callconv(.naked) void {}
+export fn entry() callconv(.c) void {}
 EOF
     if zig ast-check "$TMP_ZIG" >/dev/null 2>&1; then
-        ok "Zig calling convention syntax: supports 'callconv(.C)' / 'callconv(.Naked)'"
+        ok "Zig calling convention syntax: supports Zig 0.17.1 'callconv(.c)' / 'callconv(.naked)'"
     else
-        warn "Zig $ZIG_VER uses lowercase calling conventions ('callconv(.c)' / 'callconv(.naked)'). See Section 2.1"
+        warn "Zig $ZIG_VER failed 'callconv(.c)' / 'callconv(.naked)' syntax probe"
     fi
     rm -f "$TMP_ZIG"
 fi

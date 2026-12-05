@@ -30,22 +30,29 @@ pub const Errno = error{
     EROFS,
     EPIPE,
     ERANGE,
+    ENAMETOOLONG,
     ENOSYS,
     ENOTEMPTY,
+    ELOOP,
     ENOTSOCK,
     EDESTADDRREQ,
     EOPNOTSUPP,
     EAFNOSUPPORT,
     EADDRINUSE,
     EADDRNOTAVAIL,
+    ENOPROTOOPT,
     ENETUNREACH,
     ECONNABORTED,
     ECONNRESET,
     ENOBUFS,
     EISCONN,
     ENOTCONN,
+    ESHUTDOWN,
     ETIMEDOUT,
     ECONNREFUSED,
+    EALREADY,
+    EINPROGRESS,
+    ECANCELED,
     OutOfMemory,
 };
 
@@ -79,27 +86,34 @@ pub const ErrnoCode = enum(u16) {
     EROFS = 30,
     EPIPE = 32,
     ERANGE = 34,
+    ENAMETOOLONG = 36,
     ENOSYS = 38,
     ENOTEMPTY = 39,
+    ELOOP = 40,
     ENOTSOCK = 88,
     EDESTADDRREQ = 89,
     EOPNOTSUPP = 95,
     EAFNOSUPPORT = 97,
     EADDRINUSE = 98,
     EADDRNOTAVAIL = 99,
+    ENOPROTOOPT = 92,
     ENETUNREACH = 101,
     ECONNABORTED = 103,
     ECONNRESET = 104,
     ENOBUFS = 105,
     EISCONN = 106,
     ENOTCONN = 107,
+    ESHUTDOWN = 108,
     ETIMEDOUT = 110,
     ECONNREFUSED = 111,
+    EALREADY = 114,
+    EINPROGRESS = 115,
+    ECANCELED = 125,
 };
 
 pub inline fn toReturn(err: anytype) isize {
     const T = @TypeOf(err);
-    if (T == Errno or @typeInfo(T) == .ErrorSet) {
+    if (T == Errno or @typeInfo(T) == .error_set) {
         if (err == error.EPERM) return -1;
         if (err == error.ENOENT) return -2;
         if (err == error.ESRCH) return -3;
@@ -129,71 +143,32 @@ pub inline fn toReturn(err: anytype) isize {
         if (err == error.EROFS) return -30;
         if (err == error.EPIPE) return -32;
         if (err == error.ERANGE) return -34;
+        if (err == error.ENAMETOOLONG) return -36;
         if (err == error.ENOSYS) return -38;
         if (err == error.ENOTEMPTY) return -39;
+        if (err == error.ELOOP) return -40;
         if (err == error.ENOTSOCK) return -88;
         if (err == error.EDESTADDRREQ) return -89;
         if (err == error.EOPNOTSUPP) return -95;
         if (err == error.EAFNOSUPPORT) return -97;
         if (err == error.EADDRINUSE) return -98;
         if (err == error.EADDRNOTAVAIL) return -99;
+        if (err == error.ENOPROTOOPT) return -92;
         if (err == error.ENETUNREACH) return -101;
         if (err == error.ECONNABORTED) return -103;
         if (err == error.ECONNRESET) return -104;
         if (err == error.ENOBUFS) return -105;
         if (err == error.EISCONN) return -106;
         if (err == error.ENOTCONN) return -107;
+        if (err == error.ESHUTDOWN) return -108;
         if (err == error.ETIMEDOUT) return -110;
         if (err == error.ECONNREFUSED) return -111;
+        if (err == error.EALREADY) return -114;
+        if (err == error.EINPROGRESS) return -115;
+        if (err == error.ECANCELED) return -125;
         return -22;
     } else {
-        switch (err) {
-            .EPERM => return -1,
-            .ENOENT => return -2,
-            .ESRCH => return -3,
-            .EINTR => return -4,
-            .EIO => return -5,
-            .ENXIO => return -6,
-            .E2BIG => return -7,
-            .ENOEXEC => return -8,
-            .EBADF => return -9,
-            .ECHILD => return -10,
-            .EAGAIN => return -11,
-            .ENOMEM => return -12,
-            .EACCES => return -13,
-            .EFAULT => return -14,
-            .EBUSY => return -16,
-            .EEXIST => return -17,
-            .EXDEV => return -18,
-            .ENODEV => return -19,
-            .ENOTDIR => return -20,
-            .EISDIR => return -21,
-            .EINVAL => return -22,
-            .ENFILE => return -23,
-            .EMFILE => return -24,
-            .ENOTTY => return -25,
-            .ENOSPC => return -28,
-            .ESPIPE => return -29,
-            .EROFS => return -30,
-            .EPIPE => return -32,
-            .ERANGE => return -34,
-            .ENOSYS => return -38,
-            .ENOTEMPTY => return -39,
-            .ENOTSOCK => return -88,
-            .EDESTADDRREQ => return -89,
-            .EOPNOTSUPP => return -95,
-            .EAFNOSUPPORT => return -97,
-            .EADDRINUSE => return -98,
-            .EADDRNOTAVAIL => return -99,
-            .ENETUNREACH => return -101,
-            .ECONNABORTED => return -103,
-            .ECONNRESET => return -104,
-            .ENOBUFS => return -105,
-            .EISCONN => return -106,
-            .ENOTCONN => return -107,
-            .ETIMEDOUT => return -110,
-            .ECONNREFUSED => return -111,
-            else => return -22,
-        }
+        const code: ErrnoCode = err;
+        return -@as(isize, @intFromEnum(code));
     }
 }

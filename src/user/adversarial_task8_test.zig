@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call testMain
@@ -15,7 +15,7 @@ inline fn sys0(n: usize) isize {
     return asm volatile ("syscall"
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -24,7 +24,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -34,7 +34,7 @@ inline fn sys2(n: usize, a1: usize, a2: usize) isize {
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -45,7 +45,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -57,7 +57,7 @@ inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
           [d] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -93,7 +93,7 @@ fn fail(code: usize, msg: []const u8) noreturn {
     unreachable;
 }
 
-pub export fn testMain() callconv(.C) noreturn {
+pub export fn testMain() callconv(.c) noreturn {
     print("\n[ADVERSARIAL_TEST] START: TASK-008 IPC, dup3, O_CLOEXEC & /proc Suite\n");
 
     // =========================================================================
@@ -283,11 +283,11 @@ pub export fn testMain() callconv(.C) noreturn {
     var arg_noclo_w: [16]u8 = undefined;
     var arg_noclo_dup: [16]u8 = undefined;
 
-    const s_clo_r = std.fmt.bufPrintZ(&arg_clo_r, "{d}", .{pfd_cloexec[0]}) catch "";
-    const s_clo_w = std.fmt.bufPrintZ(&arg_clo_w, "{d}", .{pfd_cloexec[1]}) catch "";
-    const s_clo_dup = std.fmt.bufPrintZ(&arg_clo_dup, "{d}", .{10}) catch "";
-    const s_noclo_w = std.fmt.bufPrintZ(&arg_noclo_w, "{d}", .{pfd_nocloexec[1]}) catch "";
-    const s_noclo_dup = std.fmt.bufPrintZ(&arg_noclo_dup, "{d}", .{11}) catch "";
+    const s_clo_r = std.mem.printSentinel(&arg_clo_r, "{d}", .{pfd_cloexec[0]}, 0) catch "";
+    const s_clo_w = std.mem.printSentinel(&arg_clo_w, "{d}", .{pfd_cloexec[1]}, 0) catch "";
+    const s_clo_dup = std.mem.printSentinel(&arg_clo_dup, "{d}", .{10}, 0) catch "";
+    const s_noclo_w = std.mem.printSentinel(&arg_noclo_w, "{d}", .{pfd_nocloexec[1]}, 0) catch "";
+    const s_noclo_dup = std.mem.printSentinel(&arg_noclo_dup, "{d}", .{11}, 0) catch "";
 
     const exec_pid = sys0(SYS_FORK);
     if (exec_pid < 0) fail(405, "fork for execve failed");
@@ -407,7 +407,7 @@ pub export fn testMain() callconv(.C) noreturn {
     }
     if (mem_pos == 0) fail(512, "Empty read from /proc/meminfo");
     const mem_str = mem_buf[0..mem_pos];
-    if (std.mem.indexOf(u8, mem_str, "MemTotal:") == null or std.mem.indexOf(u8, mem_str, "kB\n") == null) {
+    if (std.mem.find(u8, mem_str, "MemTotal:") == null or std.mem.find(u8, mem_str, "kB\n") == null) {
         fail(513, "/proc/meminfo content missing MemTotal / kB");
     }
 

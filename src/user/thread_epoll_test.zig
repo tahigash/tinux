@@ -15,7 +15,7 @@ const LinuxEpollEvent = extern struct {
     events: u32 align(1),
     data: u64 align(1),
 };
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call mainThread
@@ -25,7 +25,7 @@ inline fn syscall0(num: usize) isize {
     return asm volatile ("syscall"
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall1(num: usize, a1: usize) isize {
@@ -33,7 +33,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
@@ -43,7 +43,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
@@ -54,7 +54,7 @@ inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 fn writeStdout(msg: []const u8) void {
@@ -71,7 +71,7 @@ var futex_gate: i32 align(4) = 0;
 var parent_tid_slot: i32 align(4) = 0;
 var child_tid_futex: i32 align(4) = 999;
 var pipe_fds: [2]i32 align(8) = .{ -1, -1 };
-export fn workerEntry() callconv(.C) noreturn {
+export fn workerEntry() callconv(.c) noreturn {
     // 1. Verify CLONE_SETTLS loaded %fs:0 properly
     const tls_magic = asm volatile ("movq %%fs:0, %[ret]"
         : [ret] "=r" (-> u64),
@@ -89,7 +89,7 @@ export fn workerEntry() callconv(.C) noreturn {
     _ = syscall1(60, 0);
     unreachable;
 }
-export fn mainThread() callconv(.C) noreturn {
+export fn mainThread() callconv(.c) noreturn {
     // 1. Create pipe for epoll notification
     if (syscall1(22, @intFromPtr(&pipe_fds)) != 0) failExit(10);
     // 2. Create epoll instance via sys_epoll_create1(0) (291)
@@ -109,9 +109,9 @@ export fn mainThread() callconv(.C) noreturn {
         CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
     const clone_rc = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call workerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -121,7 +121,7 @@ export fn mainThread() callconv(.C) noreturn {
           [a3] "{rdx}" (@intFromPtr(&parent_tid_slot)),
           [a4] "{r10}" (@intFromPtr(&child_tid_futex)),
           [a5] "{r8}" (@intFromPtr(&worker_tls)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     if (clone_rc <= 0) failExit(13);
     if (parent_tid_slot != @as(i32, @intCast(clone_rc))) failExit(14);

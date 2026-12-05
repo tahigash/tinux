@@ -67,7 +67,7 @@ echo "[ADVERSARIAL_HARNESS] Packaging initramfs.cpio..."
 python tools/cpio_writer.py "$INITRAMFS_ROOT" .cache/initramfs.cpio
 
 echo "[ADVERSARIAL_HARNESS] Building Tinux kernel for TASK-008..."
-zig build -Dtask=TASK-008
+zig build -Dtask=TASK-008 -Dinitramfs=.cache/initramfs.cpio
 
 echo "[ADVERSARIAL_HARNESS] Executing QEMU (timeout=8s)..."
 if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then

@@ -27,7 +27,7 @@ pub const EBUSY: isize = -16;
 pub const ENODEV: isize = -19;
 pub const EINVAL: isize = -22;
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
@@ -35,19 +35,19 @@ pub export fn _start() callconv(.Naked) noreturn {
 }
 
 inline fn sys1(n: usize, a1: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys2(n: usize, a1: usize, a2: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys5(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4), [e] "{r8}" (a5) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 fn puts(msg: []const u8) void {
@@ -82,7 +82,7 @@ fn printNum(num: isize) void {
     puts(buf[0..idx]);
 }
 
-export fn challengerMain() callconv(.C) noreturn {
+export fn challengerMain() callconv(.c) noreturn {
     puts("[CHALLENGER_M16_2] Starting empirical adversarial suite for TASK-016...\n");
 
     // ========================================================================

@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call testMain
@@ -15,7 +15,7 @@ inline fn sys0(n: usize) isize {
     return asm volatile ("syscall"
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -24,7 +24,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -34,7 +34,7 @@ inline fn sys2(n: usize, a1: usize, a2: usize) isize {
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -45,7 +45,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -57,7 +57,7 @@ inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
           [d] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -71,7 +71,7 @@ inline fn sys6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, 
           [d] "{r10}" (a4),
           [e] "{r8}" (a5),
           [f] "{r9}" (a6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -91,7 +91,7 @@ fn fail(code: usize, msg: []const u8) noreturn {
 var global_canary: u64 = 0x1122_3344_5566_7788;
 var global_array: [8]u32 = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
 
-pub export fn testMain() callconv(.C) noreturn {
+pub export fn testMain() callconv(.c) noreturn {
     print("\n[ADVERSARIAL_TEST] START: VMM Isolation & Fork Stress Suite\n");
 
     // =========================================================================

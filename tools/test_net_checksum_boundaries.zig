@@ -186,7 +186,7 @@ fn testRfc1071StandardVectors() !void {
 
     // Vector 3: All-zero payloads (even and odd lengths)
     for (1..32) |len| {
-        var zeros: [64]u8 = [_]u8{0} ** 64;
+        var zeros: [64]u8 = @splat(0);
         const res_z = targetInternetChecksum(zeros[0..len]);
         try std.testing.expectEqual(@as(u16, 0xffff), res_z);
         try std.testing.expectEqual(referenceRfc1071Checksum(zeros[0..len]), res_z);
@@ -248,7 +248,7 @@ fn testCarryFoldingStress() !void {
     // sum = 1024 * 0xFFFF = 0x03FF_FC00
     // Fold 1: 0x03FF + 0xFC00 = 0xFFFF
     // ~0xFFFF = 0x0000
-    var buf2k: [2048]u8 = [_]u8{0xff} ** 2048;
+    var buf2k: [2048]u8 = @splat(0xff);
     try std.testing.expectEqual(@as(u16, 0x0000), targetInternetChecksum(&buf2k));
     try std.testing.expectEqual(referenceRfc1071Checksum(&buf2k), targetInternetChecksum(&buf2k));
 
@@ -343,7 +343,7 @@ fn testSelfCheckingProperty() !void {
 fn testDifferentialRandomized() !void {
     std.debug.print("[TEST] Running 2,000 Differential Randomized Vector Comparisons...\n", .{});
 
-    var prng = std.rand.DefaultPrng.init(0x1337_2026);
+    var prng = std.Random.DefaultPrng.init(0x1337_2026);
     const random = prng.random();
 
     var buf: [2048]u8 = undefined;
@@ -364,7 +364,7 @@ fn testEthernetFramePadding() !void {
     std.debug.print("[TEST] Running Ethernet Frame Padding and Bounds Tests...\n", .{});
 
     const PACKET_BUF_SIZE: usize = 2048;
-    var tx_pkt_buf: [PACKET_BUF_SIZE]u8 align(4096) = [_]u8{0xAA} ** PACKET_BUF_SIZE;
+    var tx_pkt_buf: [PACKET_BUF_SIZE]u8 align(4096) = @splat(0xAA);
 
     // Simulate virtio_net.transmitFrame logic
     const simulateTransmit = struct {
@@ -385,7 +385,7 @@ fn testEthernetFramePadding() !void {
     }.run;
 
     // 1. ARP Frame: 42 bytes (14 EthHdr + 28 ArpPkt) -> must pad to 60 bytes (total 70 bytes with 10B header)
-    var arp_frame: [42]u8 = [_]u8{0x55} ** 42;
+    var arp_frame: [42]u8 = @splat(0x55);
     const arp_total = simulateTransmit(&tx_pkt_buf, &arp_frame) orelse return error.ArpRejected;
     try std.testing.expectEqual(@as(usize, 70), arp_total);
 
@@ -403,7 +403,7 @@ fn testEthernetFramePadding() !void {
     }
 
     // 2. ICMP Echo Request frame: 58 bytes (14 Eth + 20 IP + 8 ICMP + 16 payload) -> must pad to 60 bytes
-    var icmp_frame: [58]u8 = [_]u8{0x77} ** 58;
+    var icmp_frame: [58]u8 = @splat(0x77);
     const icmp_total = simulateTransmit(&tx_pkt_buf, &icmp_frame) orelse return error.IcmpRejected;
     try std.testing.expectEqual(@as(usize, 70), icmp_total);
     // Bytes 68..70 must be 0x00
@@ -411,12 +411,12 @@ fn testEthernetFramePadding() !void {
     try std.testing.expectEqual(@as(u8, 0x00), tx_pkt_buf[69]);
 
     // 3. Exact 60-byte frame -> untouched (total 70 bytes)
-    var f60: [60]u8 = [_]u8{0x88} ** 60;
+    var f60: [60]u8 = @splat(0x88);
     const t60 = simulateTransmit(&tx_pkt_buf, &f60) orelse return error.F60Rejected;
     try std.testing.expectEqual(@as(usize, 70), t60);
 
     // 4. Large 1514-byte frame -> total 1524 bytes, no padding
-    var f1514: [1514]u8 = [_]u8{0x99} ** 1514;
+    var f1514: [1514]u8 = @splat(0x99);
     const t1514 = simulateTransmit(&tx_pkt_buf, &f1514) orelse return error.F1514Rejected;
     try std.testing.expectEqual(@as(usize, 1524), t1514);
 
@@ -425,7 +425,7 @@ fn testEthernetFramePadding() !void {
     try std.testing.expectEqual(@as(?usize, null), empty_res);
 
     // 6. Over-sized frame (2039 bytes + 10B header > 2048) -> rejected (returns null)
-    var huge_buf: [2039]u8 = [_]u8{0x33} ** 2039;
+    var huge_buf: [2039]u8 = @splat(0x33);
     const huge_res = simulateTransmit(&tx_pkt_buf, &huge_buf);
     try std.testing.expectEqual(@as(?usize, null), huge_res);
 

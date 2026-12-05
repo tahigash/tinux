@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call testMain
@@ -15,7 +15,7 @@ inline fn sys0(n: usize) isize {
     return asm volatile ("syscall"
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -24,7 +24,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -34,7 +34,7 @@ inline fn sys2(n: usize, a1: usize, a2: usize) isize {
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -45,7 +45,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -57,7 +57,7 @@ inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
           [d] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -158,7 +158,7 @@ fn rmdirPath(path: []const u8) isize {
     return sys3(SYS_UNLINKAT, @bitCast(AT_FDCWD), @intFromPtr(&c_path), AT_REMOVEDIR);
 }
 
-pub export fn testMain() callconv(.C) noreturn {
+pub export fn testMain() callconv(.c) noreturn {
     print("\n=======================================================\n");
     print("[CHALLENGER2_TEST] START: TASK-009 Empirical Challenge Suite\n");
     print("=======================================================\n\n");

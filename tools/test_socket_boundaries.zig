@@ -54,21 +54,21 @@ pub const Socket = struct {
     nonblock: bool = false,
     state: SocketState = .CLOSED,
     bound_port: u16 = 0,
-    bound_path: [64]u8 = [_]u8{0} ** 64,
+    bound_path: [64]u8 = @splat(0),
     bound_path_len: usize = 0,
     peer_idx: ?usize = null,
     peer_closed: bool = false,
-    accept_queue: [ACCEPT_QUEUE_LEN]usize = [_]usize{0} ** ACCEPT_QUEUE_LEN,
+    accept_queue: [ACCEPT_QUEUE_LEN]usize = @splat(0),
     accept_head: usize = 0,
     accept_tail: usize = 0,
     accept_count: usize = 0,
-    rx_buf: [SOCK_BUF_SIZE]u8 = [_]u8{0} ** SOCK_BUF_SIZE,
+    rx_buf: [SOCK_BUF_SIZE]u8 = @splat(0),
     rx_read_pos: usize = 0,
     rx_write_pos: usize = 0,
     rx_count: usize = 0,
 };
 
-pub var sockets: [MAX_SOCKETS]Socket = [_]Socket{.{}} ** MAX_SOCKETS;
+pub var sockets: [MAX_SOCKETS]Socket = @splat(.{});
 var next_ephemeral_port: u16 = 49152;
 
 pub fn init() void {

@@ -23,7 +23,7 @@ pub const KernelSigAction = extern struct {
     sa_mask: u64 align(1) = 0,
 };
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call postExecMain
@@ -31,22 +31,22 @@ pub export fn _start() callconv(.Naked) noreturn {
 }
 
 inline fn sys1(n: usize, a1: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 inline fn sys4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
-    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : "rcx", "r11", "memory");
+    return asm volatile ("syscall" : [r] "={rax}" (-> isize) : [n] "{rax}" (n), [a] "{rdi}" (a1), [b] "{rsi}" (a2), [c] "{rdx}" (a3), [d] "{r10}" (a4) : .{ .rcx = true, .r11 = true, .memory = true });
 }
 
 fn writeStr(s: []const u8) void {
     _ = sys3(SYS_WRITE, 1, @intFromPtr(s.ptr), s.len);
 }
 
-export fn postExecMain() callconv(.C) noreturn {
+export fn postExecMain() callconv(.c) noreturn {
     // 1. Verify SIGUSR1 (was custom handler) is reset to SIG_DFL (0)
     var act_usr1 = KernelSigAction{};
     if (sys4(SYS_RT_SIGACTION, SIGUSR1, 0, @intFromPtr(&act_usr1), 8) != 0) {

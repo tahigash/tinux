@@ -17,13 +17,13 @@ const LinuxItimerval = extern struct {
     it_value_sec: i64 align(1) = 0,
     it_value_usec: i64 align(1) = 30_000, // 30ms timer
 };
-export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call sigTestMain
     );
 }
-export fn sigRestorer() callconv(.Naked) noreturn {
+export fn sigRestorer() callconv(.naked) noreturn {
     asm volatile (
         \\ movq $15, %rax
         \\ syscall
@@ -33,7 +33,7 @@ inline fn syscall0(num: usize) isize {
     return asm volatile ("syscall"
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall1(num: usize, a1: usize) isize {
@@ -41,7 +41,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -51,7 +51,7 @@ inline fn syscall2(num: usize, a1: usize, a2: usize) isize {
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
@@ -61,7 +61,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
@@ -72,7 +72,7 @@ inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 fn writeStdout(msg: []const u8) void {
@@ -85,9 +85,9 @@ fn failExit(code: usize) noreturn {
 var usr1_count: usize = 0;
 var alrm_count: usize = 0;
 var chld_count: usize = 0;
-export fn signalHandler(signum: usize) callconv(.C) void {
+export fn signalHandler(signum: usize) callconv(.c) void {
     // Verify 16-byte stack alignment inside C signal handler
-    var local_aligned: [16]u8 align(16) = [_]u8{0} ** 16;
+    var local_aligned: [16]u8 align(16) = @splat(0);
     local_aligned[0] = @truncate(signum);
     if ((@intFromPtr(&local_aligned) & 0xF) != 0) failExit(99);
     if (signum == SIGUSR1) {
@@ -101,7 +101,7 @@ export fn signalHandler(signum: usize) callconv(.C) void {
         writeStdout("[TINUX_SIG] Custom SIGCHLD handler invoked on child exit!\n");
     }
 }
-export fn sigTestMain() callconv(.C) noreturn {
+export fn sigTestMain() callconv(.c) noreturn {
     const act = KernelSigAction{
         .sa_handler = @intFromPtr(&signalHandler),
         .sa_flags = SA_RESTORER,

@@ -6,7 +6,7 @@ const SockAddrIn = extern struct {
     sin_family: u16 = AF_INET,
     sin_port: u16 = 0, // Big Endian
     sin_addr: [4]u8 = .{ 0, 0, 0, 0 },
-    sin_zero: [8]u8 = [_]u8{0} ** 8,
+    sin_zero: [8]u8 = @splat(0),
     comptime {
         std.debug.assert(@sizeOf(SockAddrIn) == 16);
     }
@@ -22,7 +22,7 @@ const DnsHeader = extern struct {
         std.debug.assert(@sizeOf(DnsHeader) == 12);
     }
 };
-export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call dnsTestMain
@@ -33,7 +33,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
@@ -43,7 +43,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
@@ -54,7 +54,7 @@ inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 inline fn syscall6(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) isize {
@@ -67,7 +67,7 @@ inline fn syscall6(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: u
           [a4] "{r10}" (a4),
           [a5] "{r8}" (a5),
           [a6] "{r9}" (a6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 fn writeStdout(msg: []const u8) void {
@@ -77,11 +77,11 @@ fn failExit(code: usize) noreturn {
     _ = syscall1(231, code);
     unreachable;
 }
-export fn dnsTestMain() callconv(.C) noreturn {
+export fn dnsTestMain() callconv(.c) noreturn {
     // 1. Verify /etc/resolv.conf exists and contains "nameserver 10.0.2.3"
     const r_fd = syscall4(257, @bitCast(@as(isize, -100)), @intFromPtr("etc/resolv.conf"), 0, 0);
     if (r_fd < 0) failExit(10);
-    var r_buf: [64]u8 = [_]u8{0} ** 64;
+    var r_buf: [64]u8 = @splat(0);
     const r_len = syscall3(0, @intCast(r_fd), @intFromPtr(&r_buf), r_buf.len);
     _ = syscall1(3, @intCast(r_fd));
     if (r_len <= 0) failExit(11);

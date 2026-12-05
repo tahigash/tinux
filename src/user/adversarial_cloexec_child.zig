@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ movq %rsp, %rdi
         \\ andq $-16, %rsp
@@ -17,7 +17,7 @@ inline fn sys1(n: usize, a1: usize) isize {
         : [r] "={rax}" (-> isize),
         : [n] "{rax}" (n),
           [a] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -28,7 +28,7 @@ inline fn sys3(n: usize, a1: usize, a2: usize, a3: usize) isize {
           [a] "{rdi}" (a1),
           [b] "{rsi}" (a2),
           [c] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -54,7 +54,7 @@ fn parseUsize(s: []const u8) ?usize {
     return val;
 }
 
-pub export fn childMain(initial_rsp: [*]const usize) callconv(.C) noreturn {
+pub export fn childMain(initial_rsp: [*]const usize) callconv(.c) noreturn {
     print("[CLOEXEC_CHILD] Verifying descriptors across execve...\n");
 
     const argc = initial_rsp[0];

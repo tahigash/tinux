@@ -17,7 +17,7 @@ pub const O_RDWR: usize = 2;
 pub const SEEK_SET: usize = 0;
 pub const SECTOR_SIZE: usize = 512;
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challenger1Main
@@ -28,7 +28,7 @@ inline fn sys0(num: usize) isize {
     return asm volatile ("syscall"
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -37,7 +37,7 @@ inline fn sys1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -48,7 +48,7 @@ inline fn sys3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 

@@ -23,10 +23,10 @@ const SockAddrIn = extern struct {
     sin_family: u16 = 2,
     sin_port: u16 = 0,
     sin_addr: u32 = 0x0100007F, // 127.0.0.1
-    sin_zero: [8]u8 = [_]u8{0} ** 8,
+    sin_zero: [8]u8 = @splat(0),
 };
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ movq %rsp, %rdi
         \\ andq $-16, %rsp
@@ -39,7 +39,7 @@ inline fn syscall1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -49,7 +49,7 @@ inline fn syscall2(num: usize, a1: usize, a2: usize) isize {
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -60,7 +60,7 @@ inline fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -72,7 +72,7 @@ inline fn syscall4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -85,7 +85,7 @@ inline fn syscall5(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: u
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
           [a5] "{r8}" (a5),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -99,7 +99,7 @@ inline fn syscall6(num: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: u
           [a4] "{r10}" (a4),
           [a5] "{r8}" (a5),
           [a6] "{r9}" (a6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -503,7 +503,7 @@ fn challengeNonSocketAndInvalidFds() void {
     writeStdout("[CHALLENGER] Non-socket descriptors (-ENOTSOCK) & invalid descriptors (-EBADF) verified!\n");
 }
 
-export fn challengerMain(_: [*]const u64) callconv(.C) noreturn {
+export fn challengerMain(_: [*]const u64) callconv(.c) noreturn {
     writeStdout("=== Tinux TASK-013 Adversarial Challenger Suite ===\n");
     challengeSocketpairFullDuplex();
     challengeAcceptQueueStress();

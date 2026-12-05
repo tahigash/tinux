@@ -30,7 +30,7 @@ const CLONE_CHILD_SETTID: usize = 0x01000000;
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
 
-pub export fn _start() callconv(.Naked) noreturn {
+pub export fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ andq $-16, %rsp
         \\ call challengerMain
@@ -41,7 +41,7 @@ inline fn sys0(num: usize) isize {
     return asm volatile ("syscall"
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -50,7 +50,7 @@ inline fn sys1(num: usize, a1: usize) isize {
         : [ret] "={rax}" (-> isize),
         : [num] "{rax}" (num),
           [a1] "{rdi}" (a1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -61,7 +61,7 @@ inline fn sys3(num: usize, a1: usize, a2: usize, a3: usize) isize {
           [a1] "{rdi}" (a1),
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -73,7 +73,7 @@ inline fn sys4(num: usize, a1: usize, a2: usize, a3: usize, a4: usize) isize {
           [a2] "{rsi}" (a2),
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -95,11 +95,11 @@ fn assertCond(cond: bool, msg: []const u8, fail_code: usize) void {
 // Test 1: CLONE_VM True Memory Sharing & Concurrency
 // -----------------------------------------------------------------------------
 var t1_stack: [16384]u8 align(16) = undefined;
-var t1_shared_array: [512]u32 = [_]u32{0} ** 512;
+var t1_shared_array: [512]u32 = @splat(0);
 var t1_gate: i32 align(4) = 0;
 var t1_worker_done: i32 align(4) = 0;
 
-export fn t1WorkerEntry() callconv(.C) noreturn {
+export fn t1WorkerEntry() callconv(.c) noreturn {
     while (@atomicLoad(i32, &t1_gate, .seq_cst) != 1) {
         _ = sys4(SYS_FUTEX, @intFromPtr(&t1_gate), FUTEX_WAIT, 0, 0);
     }
@@ -132,9 +132,9 @@ fn testCloneVmSharing() void {
 
     const rc = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call t1WorkerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -144,7 +144,7 @@ fn testCloneVmSharing() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@as(usize, 0)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     assertCond(rc > 0, "CLONE_VM spawn failed", 102);
 
@@ -171,7 +171,7 @@ var t2_worker_pid: isize = 0;
 var t2_worker_tid: isize = 0;
 var t2_done: i32 align(4) = 0;
 
-export fn t2WorkerEntry() callconv(.C) noreturn {
+export fn t2WorkerEntry() callconv(.c) noreturn {
     t2_worker_pid = sys0(SYS_GETPID);
     t2_worker_tid = sys0(SYS_GETTID);
     @atomicStore(i32, &t2_done, 1, .seq_cst);
@@ -191,9 +191,9 @@ fn testCloneThreadConsistency() void {
 
     const rc = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call t2WorkerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -203,7 +203,7 @@ fn testCloneThreadConsistency() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@as(usize, 0)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     assertCond(rc > 0, "CLONE_THREAD spawn failed", 202);
 
@@ -232,7 +232,7 @@ var t3_read_magic: u64 = 0;
 var t3_read_self: u64 = 0;
 var t3_read_mutated: u64 = 0;
 
-export fn t3WorkerEntry() callconv(.C) noreturn {
+export fn t3WorkerEntry() callconv(.c) noreturn {
     t3_read_magic = asm volatile ("movq %%fs:0, %[ret]"
         : [ret] "=r" (-> u64),
     );
@@ -243,7 +243,7 @@ export fn t3WorkerEntry() callconv(.C) noreturn {
     asm volatile (
         \\ movq $0x9988776655443322, %%rax
         \\ movq %%rax, %%fs:16
-        ::: "rax", "memory"
+        ::: .{ .rax = true, .memory = true }
     );
 
     t3_read_mutated = asm volatile ("movq %%fs:16, %[ret]"
@@ -265,9 +265,9 @@ fn testCloneSettls() void {
 
     const rc = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call t3WorkerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -277,7 +277,7 @@ fn testCloneSettls() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@intFromPtr(&t3_tls)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     assertCond(rc > 0, "CLONE_SETTLS spawn failed", 301);
 
@@ -300,7 +300,7 @@ var t4_parent_tid: i32 align(4) = 0;
 var t4_child_tid: i32 align(4) = 0;
 var t4_done: i32 align(4) = 0;
 
-export fn t4WorkerEntry() callconv(.C) noreturn {
+export fn t4WorkerEntry() callconv(.c) noreturn {
     @atomicStore(i32, &t4_done, 1, .seq_cst);
     _ = sys3(SYS_FUTEX, @intFromPtr(&t4_done), FUTEX_WAKE, 1);
     _ = sys1(SYS_EXIT, 0);
@@ -316,9 +316,9 @@ fn testCloneSettidPointers() void {
 
     const rc = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call t4WorkerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -328,7 +328,7 @@ fn testCloneSettidPointers() void {
           [a3] "{rdx}" (@intFromPtr(&t4_parent_tid)),
           [a4] "{r10}" (@intFromPtr(&t4_child_tid)),
           [a5] "{r8}" (@as(usize, 0)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     assertCond(rc > 0, "CLONE_PARENT/CHILD_SETTID spawn failed", 401);
     assertCond(t4_parent_tid == @as(i32, @intCast(rc)), "parent_tid mismatch", 402);
@@ -348,7 +348,7 @@ fn testCloneSettidPointers() void {
           [a3] "{rdx}" (bad_ptr),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@as(usize, 0)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     assertCond(rc_bad < 0, "Expected clone with bad ptid_ptr to fail", 404);
     writeStr("  -> CLONE_PARENT_SETTID and CLONE_CHILD_SETTID verified (valid and rejected unmapped).\n");
@@ -360,7 +360,7 @@ fn testCloneSettidPointers() void {
 var t5_stack: [16384]u8 align(16) = undefined;
 var t5_child_tid_futex: i32 align(4) = 8888;
 
-export fn t5WorkerEntry() callconv(.C) noreturn {
+export fn t5WorkerEntry() callconv(.c) noreturn {
     var sum: u64 = 0;
     var k: usize = 0;
     while (k < 1000) : (k += 1) {
@@ -379,9 +379,9 @@ fn testCloneChildCleartid() void {
 
     const rc = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call t5WorkerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -391,7 +391,7 @@ fn testCloneChildCleartid() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@intFromPtr(&t5_child_tid_futex)),
           [a5] "{r8}" (@as(usize, 0)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     assertCond(rc > 0, "CLONE_CHILD_CLEARTID spawn failed", 501);
 
@@ -411,7 +411,7 @@ fn testCloneChildCleartid() void {
 // -----------------------------------------------------------------------------
 var t6_stack: [16384]u8 align(16) = undefined;
 
-export fn t6WorkerEntry() callconv(.C) noreturn {
+export fn t6WorkerEntry() callconv(.c) noreturn {
     _ = sys1(SYS_EXIT, 42);
     unreachable;
 }
@@ -424,9 +424,9 @@ fn testThreadExitIsolation() void {
 
     const rc = asm volatile (
         \\ syscall
-        \\ testq %rax, %rax
+        \\ testq %%rax, %%rax
         \\ jnz 1f
-        \\ xorq %rbp, %rbp
+        \\ xorq %%rbp, %%rbp
         \\ call t6WorkerEntry
         \\ 1:
         : [ret] "={rax}" (-> isize),
@@ -436,7 +436,7 @@ fn testThreadExitIsolation() void {
           [a3] "{rdx}" (@as(usize, 0)),
           [a4] "{r10}" (@as(usize, 0)),
           [a5] "{r8}" (@as(usize, 0)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
     assertCond(rc > 0, "Thread spawn failed", 601);
 
@@ -490,7 +490,7 @@ fn testFutexEdgeCases() void {
 // -----------------------------------------------------------------------------
 // Main Entry
 // -----------------------------------------------------------------------------
-export fn challengerMain() callconv(.C) noreturn {
+export fn challengerMain() callconv(.c) noreturn {
     writeStr("=================================================================\n");
     writeStr("Tinux TASK-014 Empirical Adversarial Challenger Verification\n");
     writeStr("=================================================================\n");

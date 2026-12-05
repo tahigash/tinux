@@ -132,7 +132,7 @@ Tinux implements over **65 core Linux x86_64 system calls**, covering the essent
 
 ### Prerequisites
 
-* **Zig** (`0.13.0`, `0.14.0`, or `0.15.0+`, with no external cross-compilers needed)
+* **Zig** (`0.17.1`, with no external cross-compilers needed)
 * **QEMU** (`qemu-system-x86_64`)
 * Standard POSIX archiving tools (`cpio`, `tar`)
 

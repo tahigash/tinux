@@ -88,7 +88,12 @@ truncate -s 2M "$DISK_IMG" 2>/dev/null || dd if=/dev/zero of="$DISK_IMG" bs=1k c
 # 6. Repack initramfs.cpio and rebuild kernel
 echo -e "${CYAN}[PACKER]${NC} Updating initramfs.cpio and building Tinux kernel..."
 "$PYTHON_BIN" tools/cpio_writer.py "$INITRAMFS_ROOT" .cache/initramfs.cpio
-zig build
+zig build -Dtask=TASK-020 -Dinitramfs=.cache/initramfs.cpio
+
+QEMU_DISK_IMG="$DISK_IMG"
+if command -v cygpath >/dev/null 2>&1; then
+    QEMU_DISK_IMG=$(cygpath -m "$DISK_IMG")
+fi
 
 echo ""
 echo -e "${GREEN}======================================================================${NC}"
@@ -109,7 +114,7 @@ qemu-system-x86_64 \
     -no-reboot \
     -serial mon:stdio \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -drive "file=$DISK_IMG,format=raw,if=none,id=drv0" \
+    -drive "file=$QEMU_DISK_IMG,format=raw,if=none,id=drv0" \
     -device "virtio-blk-pci,drive=drv0,disable-legacy=off" \
     -netdev "user,id=net0" \
     -device "virtio-net-pci,netdev=net0,disable-legacy=off" || true

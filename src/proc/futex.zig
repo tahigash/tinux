@@ -1,19 +1,158 @@
+const std = @import("std");
 const task = @import("task.zig");
+const vmm = @import("../mm/vmm.zig");
+const spinlock = @import("../sync/spinlock.zig");
+
 pub const FUTEX_WAIT: usize = 0;
 pub const FUTEX_WAKE: usize = 1;
+pub const FUTEX_REQUEUE: usize = 3;
+pub const FUTEX_CMP_REQUEUE: usize = 4;
 pub const FUTEX_WAIT_BITSET: usize = 9;
 pub const FUTEX_WAKE_BITSET: usize = 10;
 pub const FUTEX_CMD_MASK: usize = 0x7F;
-pub fn wakeByPaddr(paddr: usize, max_wake: usize) usize {
-    var woken: usize = 0;
-    if (max_wake == 0) return 0;
-    for (&task.tasks) |*t| {
-        if (t.state == .WAITING_FUTEX and t.wait_futex_paddr == paddr) {
-            t.state = .READY;
-            t.wait_futex_paddr = 0;
-            woken += 1;
-            if (woken >= max_wake) break;
+
+pub const MAX_FUTEX_WAITERS: usize = 64;
+
+const FutexWaiter = struct {
+    in_use: bool = false,
+    task_idx: usize = 0,
+    paddr: usize = 0,
+};
+
+var futex_lock: spinlock.IrqSpinLock = .init(.ipc_or_sock);
+var waiters: [MAX_FUTEX_WAITERS]FutexWaiter = @splat(.{});
+
+/// Atomically verifies `*paddr == expected_val` and registers `cur_idx` as a waiter
+/// under `futex_lock`, eliminating lost wakeups with concurrent `wakeByPaddr`.
+pub fn prepareWait(paddr: usize, expected_val: i32, cur_idx: usize, cur_task: *task.Task) bool {
+    const guard = futex_lock.acquire();
+    defer guard.release();
+
+    const cur_val = @as(*const volatile i32, @ptrFromInt(vmm.physToKernelVirt(paddr))).*;
+    if (cur_val != expected_val) {
+        return false;
+    }
+
+    cur_task.wait_futex_paddr = paddr;
+    task.storeState(cur_task, .WAITING_FUTEX);
+
+    // Update existing waiter entry for cur_idx or take a free slot
+    var free_slot: ?usize = null;
+    for (&waiters, 0..) |*w, i| {
+        if (w.in_use and w.task_idx == cur_idx) {
+            w.paddr = paddr;
+            return true;
+        }
+        if (!w.in_use and free_slot == null) {
+            free_slot = i;
         }
     }
+    if (free_slot) |slot| {
+        waiters[slot] = .{
+            .in_use = true,
+            .task_idx = cur_idx,
+            .paddr = paddr,
+        };
+    }
+    return true;
+}
+
+pub fn cancelWait(task_idx: usize) void {
+    const guard = futex_lock.acquire();
+    defer guard.release();
+    for (&waiters) |*w| {
+        if (w.in_use and w.task_idx == task_idx) {
+            w.* = .{};
+        }
+    }
+}
+
+pub fn wakeByPaddr(paddr: usize, max_wake: usize) usize {
+    if (max_wake == 0) return 0;
+
+    var wake_ids: [MAX_FUTEX_WAITERS]usize = undefined;
+    var pop_count: usize = 0;
+
+    {
+        const guard = futex_lock.acquire();
+        defer guard.release();
+        for (&waiters) |*w| {
+            if (pop_count >= max_wake) break;
+            if (w.in_use and w.paddr == paddr) {
+                wake_ids[pop_count] = w.task_idx;
+                pop_count += 1;
+                w.* = .{};
+            }
+        }
+    }
+
+    var woken: usize = 0;
+    for (wake_ids[0..pop_count]) |t_idx| {
+        if (task.wakeFutexTaskByIndex(t_idx, paddr)) {
+            woken += 1;
+        }
+    }
+
+    // Fallback scan covers >MAX_FUTEX_WAITERS saturation gracefully
+    if (woken < max_wake) {
+        woken += task.wakeFutexWaitersFallback(paddr, max_wake - woken);
+    }
     return woken;
+}
+
+pub fn requeueByPaddr(
+    paddr1: usize,
+    paddr2: usize,
+    max_wake: usize,
+    max_requeue: usize,
+    expected_val: ?i32,
+) error{Again}!usize {
+    var wake_ids: [MAX_FUTEX_WAITERS]usize = undefined;
+    var wake_count: usize = 0;
+    var requeued: usize = 0;
+
+    {
+        const tt_guard = task.acquireTaskTableLock();
+        defer tt_guard.release();
+        const f_guard = futex_lock.acquire();
+        defer f_guard.release();
+
+        if (expected_val) |exp| {
+            const cur_val = @as(*const volatile i32, @ptrFromInt(vmm.physToKernelVirt(paddr1))).*;
+            if (cur_val != exp) {
+                return error.Again;
+            }
+        }
+
+        for (&waiters) |*w| {
+            if (!w.in_use or w.paddr != paddr1) continue;
+            const t_idx = w.task_idx;
+            if (wake_count < max_wake) {
+                w.* = .{};
+                if (task.getTaskAt(t_idx)) |t| {
+                    if (t.state == .WAITING_FUTEX and t.wait_futex_paddr == paddr1) {
+                        task.storeState(t, .READY);
+                        t.wait_futex_paddr = 0;
+                        wake_ids[wake_count] = t_idx;
+                        wake_count += 1;
+                    }
+                }
+            } else if (requeued < max_requeue) {
+                w.paddr = paddr2;
+                if (task.getTaskAt(t_idx)) |t| {
+                    if (t.state == .WAITING_FUTEX and t.wait_futex_paddr == paddr1) {
+                        t.wait_futex_paddr = paddr2;
+                        requeued += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (wake_count > 0) {
+        task.finishWakeIndices(wake_ids[0..wake_count]);
+    }
+    return wake_count + requeued;
 }

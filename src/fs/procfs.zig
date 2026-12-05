@@ -1,24 +1,30 @@
 const std = @import("std");
 const vfs = @import("vfs.zig");
 const pmm = @import("../mm/pmm.zig");
+const dma = @import("../mm/dma.zig");
 const task = @import("../proc/task.zig");
 const timer = @import("../drivers/timer.zig");
 const profiler = @import("../syscall/profiler.zig");
 const socket = @import("../net/socket.zig");
+const tcp = @import("../net/tcp.zig");
 const virtio_blk = @import("../drivers/virtio_blk.zig");
 const tarfs = @import("tarfs.zig");
+const ext2 = @import("ext2.zig");
+const virtiofs = @import("virtiofs.zig");
 const virtio_net = @import("../drivers/virtio_net.zig");
 const netstack = @import("../net/netstack.zig");
-const apic = @import("../arch/x86_64/apic.zig");
+const hal = @import("../arch/hal.zig");
+const sec_ns = @import("../security/ns.zig");
+const sec_policy = @import("../security/policy.zig");
+const uring = @import("../io/uring.zig");
+const unwind = @import("../debug/unwind.zig");
 
 var cpuinfo_buf: [1024]u8 = undefined;
 var stat_buf: [512]u8 = undefined;
 var meminfo_buf: [256]u8 = undefined;
 var uptime_buf: [64]u8 = undefined;
-var proc_stat_bufs: [task.MAX_TASKS][256]u8 = undefined;
-var proc_status_bufs: [task.MAX_TASKS][256]u8 = undefined;
-var proc_cmdline_bufs: [task.MAX_TASKS][128]u8 = undefined;
 var net_tcp_buf: [2048]u8 = undefined;
+var net_tcp_stats_buf: [768]u8 = undefined;
 var net_udp_buf: [2048]u8 = undefined;
 var udp_history_port: u16 = 0;
 
@@ -30,13 +36,25 @@ var net_unix_buf: [2048]u8 = undefined;
 
 var net_arp_buf: [1024]u8 = undefined;
 var net_dev_buf: [1024]u8 = undefined;
+var net_route_buf: [1024]u8 = undefined;
+var net_dhcp_buf: [512]u8 = undefined;
+var virtio_net_buf: [768]u8 = undefined;
 var syscalls_buf: [4096]u8 = undefined;
 var strace_buf: [256]u8 = undefined;
 var partitions_buf: [128]u8 = undefined;
-var mounts_buf: [256]u8 = undefined;
+var mounts_buf: [512]u8 = undefined;
+var virtio_buf: [768]u8 = undefined;
+var ext2_buf: [512]u8 = undefined;
+var virtiofs_buf: [512]u8 = undefined;
+var security_buf: [1024]u8 = undefined;
+var hal_buf: [256]u8 = undefined;
+var domain_buf: [768]u8 = undefined;
+var uring_buf: [512]u8 = undefined;
+var unwind_buf: [2048]u8 = undefined;
+var syscalls_cpu_buf: [2048]u8 = undefined;
 
 pub fn refreshCpuinfo() void {
-    const cpus = apic.getOnlineCpuCount();
+    const cpus = hal.smp.getOnlineCpuCount();
     var pos: usize = 0;
     for (0..cpus) |i| {
         var block_buf: [256]u8 = undefined;
@@ -54,7 +72,7 @@ pub fn refreshCpuinfo() void {
 }
 
 pub fn refreshStat() void {
-    const cpus = apic.getOnlineCpuCount();
+    const cpus = hal.smp.getOnlineCpuCount();
     var pos: usize = 0;
     var agg_buf: [128]u8 = undefined;
     const agg = std.fmt.bufPrint(
@@ -82,26 +100,35 @@ pub fn refreshStat() void {
 }
 
 pub fn refreshMounts() void {
-    if (tarfs.isMounted()) {
-        const pfx = tarfs.mountPrefix();
-        var target_buf: [64]u8 = undefined;
-        const target_str = if (pfx.len > 0 and pfx[0] == '/')
-            pfx
+    const entries = vfs.mountTable().listMounts();
+    var pos: usize = 0;
+    for (entries) |*e| {
+        const pfx = e.prefix();
+        const ftype = e.fstype();
+        const dev = if (std.mem.eql(u8, ftype, "tarfs") or std.mem.eql(u8, ftype, "ext2"))
+            "/dev/vda"
+        else if (std.mem.eql(u8, ftype, "virtiofs"))
+            virtiofs.mountTag()
         else
-            std.fmt.bufPrint(&target_buf, "/{s}", .{pfx}) catch "/mnt";
-
-        const mounts_slice = std.fmt.bufPrint(
-            &mounts_buf,
-            "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n/dev/vda {s} tarfs rw 0 0\n",
-            .{target_str},
-        ) catch "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n/dev/vda /mnt tarfs rw 0 0\n";
-        _ = vfs.registerNode("proc/mounts", vfs.S_IFREG | 0o444, mounts_slice);
-    } else {
+            ftype;
+        var line_buf: [160]u8 = undefined;
+        const line = if (pfx.len == 0)
+            std.fmt.bufPrint(&line_buf, "{s} / {s} rw 0 0\n", .{ dev, ftype }) catch continue
+        else
+            std.fmt.bufPrint(&line_buf, "{s} /{s} {s} rw 0 0\n", .{ dev, pfx, ftype }) catch continue;
+        if (pos + line.len <= mounts_buf.len) {
+            @memcpy(mounts_buf[pos .. pos + line.len], line);
+            pos += line.len;
+        }
+    }
+    if (pos == 0) {
         _ = vfs.registerNode(
             "proc/mounts",
             vfs.S_IFREG | 0o444,
             "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n",
         );
+    } else {
+        _ = vfs.registerNode("proc/mounts", vfs.S_IFREG | 0o444, mounts_buf[0..pos]);
     }
 }
 
@@ -132,6 +159,11 @@ pub fn initAndRegister() void {
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
     );
     _ = vfs.registerNode(
+        "proc/net/tcp_stats",
+        vfs.S_IFREG | 0o444,
+        "active_conns: 0\n",
+    );
+    _ = vfs.registerNode(
         "proc/net/udp",
         vfs.S_IFREG | 0o444,
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
@@ -152,12 +184,26 @@ pub fn initAndRegister() void {
         vfs.S_IFREG | 0o444,
         "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n",
     );
+    _ = vfs.registerNode(
+        "proc/net/route",
+        vfs.S_IFREG | 0o444,
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+    );
+    _ = vfs.registerNode(
+        "proc/net/dhcp",
+        vfs.S_IFREG | 0o444,
+        "state: INIT\n",
+    );
 
     refreshDynamicNodes();
+    refreshDomain();
+    refreshUring();
+    refreshUnwind();
+    refreshSyscallsCpu();
 }
 
 pub fn refreshDynamicNodes() void {
-    const total_kb = pmm.TOTAL_RAM_BYTES / 1024;
+    const total_kb = pmm.getManagedRamBytes() / 1024;
     const free_kb = pmm.getFreePageCount() * 4;
     const meminfo_slice = std.fmt.bufPrint(
         &meminfo_buf,
@@ -189,6 +235,118 @@ pub fn refreshDynamicNodes() void {
     ) catch "major minor  #blocks  name\n 254        0       1024 vda\n";
     _ = vfs.registerNode("proc/partitions", vfs.S_IFREG | 0o444, part_slice);
 
+    // /proc/virtio telemetry
+    const tel = virtio_blk.getTelemetry();
+    const ds = dma.getStats();
+    const virtio_slice = std.fmt.bufPrint(
+        &virtio_buf,
+        "device: virtio-blk (/dev/vda)\n" ++
+            "transport: {s}\n" ++
+            "pci_device_id: 0x{x:0>4}\n" ++
+            "irq_mode: {s}\n" ++
+            "queue_size: {d}\n" ++
+            "capacity_sectors: {d}\n" ++
+            "irq_count: {d}\n" ++
+            "requests_completed: {d}\n" ++
+            "sectors_read: {d}\n" ++
+            "sectors_written: {d}\n" ++
+            "dma_allocs: {d}\n" ++
+            "dma_frees: {d}\n" ++
+            "dma_active_regions: {d}\n" ++
+            "dma_active_pages: {d}\n" ++
+            "dma_peak_pages: {d}\n",
+        .{
+            tel.transport_str,
+            tel.pci_device_id,
+            tel.irq_mode_str,
+            tel.queue_size,
+            tel.capacity_sectors,
+            tel.irq_count,
+            tel.requests_completed,
+            tel.sectors_read,
+            tel.sectors_written,
+            ds.total_allocs,
+            ds.total_frees,
+            ds.active_regions,
+            ds.active_pages,
+            ds.peak_pages,
+        },
+    ) catch "device: virtio-blk\n";
+    _ = vfs.registerNode("proc/virtio", vfs.S_IFREG | 0o444, virtio_slice);
+
+    // /proc/ext2 telemetry
+    const ex = ext2.getTelemetry();
+    const ext2_slice = std.fmt.bufPrint(
+        &ext2_buf,
+        "mounted: {d}\n" ++
+            "mountpoint: /{s}\n" ++
+            "block_size: {d}\n" ++
+            "blocks_count: {d}\n" ++
+            "free_blocks: {d}\n" ++
+            "inodes_count: {d}\n" ++
+            "free_inodes: {d}\n" ++
+            "inode_size: {d}\n" ++
+            "open_files: {d}\n" ++
+            "cache_hits: {d}\n" ++
+            "cache_misses: {d}\n" ++
+            "cache_evictions: {d}\n" ++
+            "cache_writebacks: {d}\n" ++
+            "dirty_blocks: {d}\n",
+        .{
+            @intFromBool(ex.mounted),
+            ex.mountpoint(),
+            ex.block_size,
+            ex.blocks_count,
+            ex.free_blocks,
+            ex.inodes_count,
+            ex.free_inodes,
+            ex.inode_size,
+            ex.open_files,
+            ex.cache_stats.hits,
+            ex.cache_stats.misses,
+            ex.cache_stats.evictions,
+            ex.cache_stats.writebacks,
+            ex.cache_stats.dirty_count,
+        },
+    ) catch "mounted: 0\n";
+    _ = vfs.registerNode("proc/ext2", vfs.S_IFREG | 0o444, ext2_slice);
+
+    // /proc/virtiofs telemetry
+    const vfs_tel = virtiofs.getTelemetry();
+    const virtiofs_slice = std.fmt.bufPrint(
+        &virtiofs_buf,
+        "mounted: {d}\n" ++
+            "mountpoint: /{s}\n" ++
+            "tag: {s}\n" ++
+            "transport: {s}\n" ++
+            "irq_mode: {s}\n" ++
+            "fuse_version: {d}.{d}\n" ++
+            "max_write: {d}\n" ++
+            "open_handles: {d}\n" ++
+            "irq_count: {d}\n" ++
+            "fuse_requests: {d}\n" ++
+            "fuse_errors: {d}\n" ++
+            "bytes_read: {d}\n" ++
+            "bytes_written: {d}\n",
+        .{
+            @intFromBool(vfs_tel.mounted),
+            vfs_tel.mountpoint(),
+            vfs_tel.tag(),
+            vfs_tel.mode_str,
+            vfs_tel.irq_mode_str,
+            vfs_tel.peer_major,
+            vfs_tel.peer_minor,
+            vfs_tel.max_write,
+            vfs_tel.open_handles,
+            vfs_tel.irq_count,
+            vfs_tel.fuse_requests,
+            vfs_tel.fuse_errors,
+            vfs_tel.bytes_read,
+            vfs_tel.bytes_written,
+        },
+    ) catch "mounted: 0\n";
+    _ = vfs.registerNode("proc/virtiofs", vfs.S_IFREG | 0o444, virtiofs_slice);
+
     // /proc/net/tcp
     var tcp_pos: usize = 0;
     const tcp_hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
@@ -197,7 +355,7 @@ pub fn refreshDynamicNodes() void {
 
     var tcp_sl: usize = 0;
     for (&socket.sockets, 0..) |*s, idx| {
-        if (s.in_use and s.domain == socket.AF_INET and s.sock_type == socket.SOCK_STREAM) {
+        if (s.in_use and s.domain == socket.AF_INET and s.sock_type == socket.SOCK_STREAM and s.tcp_conn_idx == null) {
             const st_hex: []const u8 = switch (s.state) {
                 .LISTENING => "0A",
                 .CONNECTED => "01",
@@ -220,7 +378,58 @@ pub fn refreshDynamicNodes() void {
             }
         }
     }
+    const ext_tcp_rows = tcp.kernelFormatProcTcp(net_tcp_buf[tcp_pos..], tcp_sl);
+    tcp_pos += ext_tcp_rows.len;
     _ = vfs.registerNode("proc/net/tcp", vfs.S_IFREG | 0o444, net_tcp_buf[0..tcp_pos]);
+
+    // /proc/net/tcp_stats
+    const tst = tcp.kernelGetStats();
+    const tcp_stats_slice = std.fmt.bufPrint(
+        &net_tcp_stats_buf,
+        "active_conns: {d}\n" ++
+            "syns_sent: {d}\n" ++
+            "syn_acks_sent: {d}\n" ++
+            "established: {d}\n" ++
+            "segments_tx: {d}\n" ++
+            "segments_rx: {d}\n" ++
+            "bytes_tx: {d}\n" ++
+            "bytes_rx: {d}\n" ++
+            "retransmits: {d}\n" ++
+            "fast_retransmits: {d}\n" ++
+            "rto_timeouts: {d}\n" ++
+            "bad_checksums: {d}\n" ++
+            "rsts_tx: {d}\n" ++
+            "rsts_rx: {d}\n" ++
+            "fins_tx: {d}\n" ++
+            "fins_rx: {d}\n" ++
+            "dup_acks_rx: {d}\n" ++
+            "last_cwnd: {d}\n" ++
+            "last_ssthresh: {d}\n" ++
+            "last_rto_ticks: {d}\n",
+        .{
+            tst.active_conns,
+            tst.syns_sent,
+            tst.syn_acks_sent,
+            tst.established_count,
+            tst.segments_tx,
+            tst.segments_rx,
+            tst.bytes_tx,
+            tst.bytes_rx,
+            tst.retransmits,
+            tst.fast_retransmits,
+            tst.rto_timeouts,
+            tst.bad_checksums,
+            tst.rsts_tx,
+            tst.rsts_rx,
+            tst.fins_tx,
+            tst.fins_rx,
+            tst.dup_acks_rx,
+            tst.last_cwnd,
+            tst.last_ssthresh,
+            tst.last_rto_ticks,
+        },
+    ) catch "active_conns: 0\n";
+    _ = vfs.registerNode("proc/net/tcp_stats", vfs.S_IFREG | 0o444, tcp_stats_slice);
 
     // /proc/net/udp
     var udp_pos: usize = 0;
@@ -333,25 +542,196 @@ pub fn refreshDynamicNodes() void {
     }
     _ = vfs.registerNode("proc/net/dev", vfs.S_IFREG | 0o444, net_dev_buf[0..dev_pos]);
 
+    // /proc/net/route
+    const route_slice = netstack.getRouteTable().formatProcRoute(&net_route_buf);
+    _ = vfs.registerNode("proc/net/route", vfs.S_IFREG | 0o444, route_slice);
+
+    // /proc/net/dhcp
+    const nc = netstack.getConfig();
+    const dc = netstack.getDhcpClient();
+    const dhcp_slice = std.fmt.bufPrint(
+        &net_dhcp_buf,
+        "state: {s}\n" ++
+            "bound: {d}\n" ++
+            "xid: 0x{x:0>8}\n" ++
+            "ip: {d}.{d}.{d}.{d}\n" ++
+            "netmask: {d}.{d}.{d}.{d}\n" ++
+            "gateway: {d}.{d}.{d}.{d}\n" ++
+            "dns: {d}.{d}.{d}.{d}\n" ++
+            "server_id: {d}.{d}.{d}.{d}\n" ++
+            "lease_secs: {d}\n" ++
+            "discovers: {d}\n" ++
+            "offers: {d}\n" ++
+            "requests: {d}\n" ++
+            "acks: {d}\n",
+        .{
+            dc.stateName(),
+            @intFromBool(nc.dhcp_bound),
+            dc.xid,
+            nc.ip[0],          nc.ip[1],          nc.ip[2],          nc.ip[3],
+            nc.netmask[0],     nc.netmask[1],     nc.netmask[2],     nc.netmask[3],
+            nc.gateway[0],     nc.gateway[1],     nc.gateway[2],     nc.gateway[3],
+            nc.dns_server[0],  nc.dns_server[1],  nc.dns_server[2],  nc.dns_server[3],
+            nc.dhcp_server[0], nc.dhcp_server[1], nc.dhcp_server[2], nc.dhcp_server[3],
+            nc.lease_secs,
+            dc.discovers_sent,
+            dc.offers_received,
+            dc.requests_sent,
+            dc.acks_received,
+        },
+    ) catch "state: INIT\n";
+    _ = vfs.registerNode("proc/net/dhcp", vfs.S_IFREG | 0o444, dhcp_slice);
+
+    // /proc/virtio_net telemetry
+    const ntel = virtio_net.getTelemetry();
+    const nps = ntel.pool_stats;
+    const vnet_slice = std.fmt.bufPrint(
+        &virtio_net_buf,
+        "device: virtio-net (eth0)\n" ++
+            "transport: {s}\n" ++
+            "pci_device_id: 0x{x:0>4}\n" ++
+            "irq_mode: {s}\n" ++
+            "rx_queue_size: {d}\n" ++
+            "tx_queue_size: {d}\n" ++
+            "hdr_len: {d}\n" ++
+            "irq_count: {d}\n" ++
+            "rx_packets: {d}\n" ++
+            "tx_packets: {d}\n" ++
+            "rx_bytes: {d}\n" ++
+            "tx_bytes: {d}\n" ++
+            "pkt_pool_cap: {d}\n" ++
+            "pkt_pool_in_use: {d}\n" ++
+            "pkt_pool_peak: {d}\n" ++
+            "pkt_pool_allocs: {d}\n" ++
+            "pkt_pool_frees: {d}\n" ++
+            "pkt_pool_drops: {d}\n",
+        .{
+            ntel.transport_str,
+            ntel.pci_device_id,
+            ntel.irq_mode_str,
+            ntel.rx_queue_size,
+            ntel.tx_queue_size,
+            ntel.hdr_len,
+            ntel.irq_count,
+            ntel.rx_packets,
+            ntel.tx_packets,
+            ntel.rx_bytes,
+            ntel.tx_bytes,
+            nps.capacity,
+            nps.in_use,
+            nps.peak_in_use,
+            nps.alloc_count,
+            nps.free_count,
+            nps.exhausted_drops,
+        },
+    ) catch "device: virtio-net\n";
+    _ = vfs.registerNode("proc/virtio_net", vfs.S_IFREG | 0o444, vnet_slice);
+
     refreshCpuinfo();
     refreshStat();
     refreshMounts();
+    refreshSecurity();
+    refreshHal();
     syncProcessNodes();
+}
+
+pub fn refreshHal() void {
+    const hal_slice = hal.formatProcHal(&hal_buf);
+    _ = vfs.registerNode("proc/hal", vfs.S_IFREG | 0o444, hal_slice);
+}
+
+pub fn refreshSecurity() void {
+    const sec_slice = hal.sec.formatProcSecurity(&security_buf);
+    _ = vfs.registerNode("proc/security", vfs.S_IFREG | 0o444, sec_slice);
+}
+
+pub fn refreshDomain() void {
+    const cur_opt = task.getTaskAt(task.currentTaskIndex());
+    const dom_slice: []const u8 = if (cur_opt) |t| blk: {
+        break :blk std.fmt.bufPrint(
+            &domain_buf,
+            "domain_id: {d}\n" ++
+                "uts_ns: {d}\n" ++
+                "pid_ns: {d}\n" ++
+                "mnt_ns: {d}\n" ++
+                "vpid: {d}\n" ++
+                "cap_eff: 0x{x:0>16}\n" ++
+                "cap_prm: 0x{x:0>16}\n" ++
+                "cap_inh: 0x{x:0>16}\n" ++
+                "cap_bnd: 0x{x:0>16}\n" ++
+                "no_new_privs: {d}\n" ++
+                "chroot: /{s}\n" ++
+                "seccomp_mode: {d}\n" ++
+                "policy_blocked: {d}\n" ++
+                "policy_killed: {d}\n",
+            .{
+                t.cred.domain_id,
+                sec_ns.getUtsId(t.uts_ns_idx),
+                sec_ns.getPidNsId(t.pid_ns_idx),
+                sec_ns.getMntNsId(t.mnt_ns_idx),
+                t.visiblePid(),
+                t.cred.effective,
+                t.cred.permitted,
+                t.cred.inheritable,
+                t.cred.bounding,
+                @intFromBool(t.cred.no_new_privs),
+                t.rootPrefix(),
+                sec_policy.getMode(t.policy_idx),
+                sec_policy.getBlockedCount(),
+                sec_policy.getKilledCount(),
+            },
+        ) catch "domain_id: 0\n";
+    } else std.fmt.bufPrint(
+        &domain_buf,
+        "domain_id: 0\n" ++
+            "uts_ns: 0\n" ++
+            "pid_ns: 0\n" ++
+            "mnt_ns: 0\n" ++
+            "vpid: 0\n" ++
+            "cap_eff: 0x000001ffffffffff\n" ++
+            "cap_prm: 0x000001ffffffffff\n" ++
+            "cap_inh: 0x0000000000000000\n" ++
+            "cap_bnd: 0x000001ffffffffff\n" ++
+            "no_new_privs: 0\n" ++
+            "chroot: /\n" ++
+            "seccomp_mode: 0\n" ++
+            "policy_blocked: {d}\n" ++
+            "policy_killed: {d}\n",
+        .{
+            sec_policy.getBlockedCount(),
+            sec_policy.getKilledCount(),
+        },
+    ) catch "domain_id: 0\n";
+    _ = vfs.registerNode("proc/domain", vfs.S_IFREG | 0o444, dom_slice);
+}
+
+pub fn refreshUring() void {
+    const slice = uring.formatProcUring(&uring_buf);
+    _ = vfs.registerNode("proc/uring", vfs.S_IFREG | 0o444, slice);
+}
+
+pub fn refreshUnwind() void {
+    const slice = unwind.formatProcUnwind(&unwind_buf);
+    _ = vfs.registerNode("proc/unwind", vfs.S_IFREG | 0o444, slice);
+}
+
+pub fn refreshSyscallsCpu() void {
+    const slice = profiler.formatPerCpuReport(&syscalls_cpu_buf);
+    _ = vfs.registerNode("proc/syscalls_cpu", vfs.S_IFREG | 0o444, slice);
 }
 
 pub fn syncProcessNodes() void {
     // Purge stale numeric process nodes for tasks that no longer exist
-    for (&vfs.nodes) |*n| {
+    const all_nodes = vfs.nodesSlice();
+    for (all_nodes, 0..) |*n, n_idx| {
         if (n.in_use and std.mem.startsWith(u8, n.name(), "proc/")) {
             const rest = n.name()["proc/".len..];
             if (rest.len > 0 and rest[0] >= '0' and rest[0] <= '9') {
-                const slash_idx = std.mem.indexOfScalar(u8, rest, '/');
+                const slash_idx = std.mem.findScalar(u8, rest, '/');
                 const pid_str = if (slash_idx) |idx| rest[0..idx] else rest;
                 if (std.fmt.parseInt(usize, pid_str, 10)) |p| {
                     if (task.getTaskByPid(p) == null) {
-                        n.in_use = false;
-                        n.name_len = 0;
-                        n.size = 0;
+                        vfs.clearNodeSlot(n_idx);
                     }
                 } else |_| {}
             }
@@ -359,8 +739,9 @@ pub fn syncProcessNodes() void {
     }
 
     // Traverse active tasks and update /proc/[pid]/...
-    for (&task.tasks, 0..) |*t, idx| {
-        if (t.state != .UNUSED and t.pid > 0) {
+    for (task.slotsSlice()) |slot_opt| {
+        const t = slot_opt orelse continue;
+        if (t.state.isAlive() and t.pid > 0) {
             var dir_path_buf: [32]u8 = undefined;
             const dir_path = std.fmt.bufPrint(&dir_path_buf, "proc/{d}", .{t.pid}) catch continue;
             _ = vfs.registerNode(dir_path, vfs.S_IFDIR | 0o555, "");
@@ -376,7 +757,7 @@ pub fn syncProcessNodes() void {
             const stat_path = std.fmt.bufPrint(&stat_path_buf, "proc/{d}/stat", .{t.pid}) catch continue;
             const pgrp = if (t.pgid != 0) t.pgid else t.pid;
             const stat_content = std.fmt.bufPrint(
-                &proc_stat_bufs[idx],
+                &t.proc_stat_buf,
                 "{d} ({s}) {c} {d} {d} 1 0 1 0 0 0 0 0 1 1 0 0 20 0 1 0 1 409600 100\n",
                 .{ t.pid, t.comm(), state_char, t.parent_pid, pgrp },
             ) catch "";
@@ -386,7 +767,7 @@ pub fn syncProcessNodes() void {
             var status_path_buf: [32]u8 = undefined;
             const status_path = std.fmt.bufPrint(&status_path_buf, "proc/{d}/status", .{t.pid}) catch continue;
             const status_content = std.fmt.bufPrint(
-                &proc_status_bufs[idx],
+                &t.proc_status_buf,
                 "Name:\t{s}\nState:\t{c}\nPid:\t{d}\nPPid:\t{d}\n",
                 .{ t.comm(), state_char, t.pid, t.parent_pid },
             ) catch "";
@@ -395,7 +776,7 @@ pub fn syncProcessNodes() void {
             // 3. /proc/[pid]/cmdline
             var cmdline_path_buf: [32]u8 = undefined;
             const cmdline_path = std.fmt.bufPrint(&cmdline_path_buf, "proc/{d}/cmdline", .{t.pid}) catch continue;
-            const cmd_slice = std.fmt.bufPrint(&proc_cmdline_bufs[idx], "{s}\x00", .{t.cmdline()}) catch "";
+            const cmd_slice = std.fmt.bufPrint(&t.proc_cmdline_buf, "{s}\x00", .{t.cmdline()}) catch "";
             _ = vfs.registerNode(cmdline_path, vfs.S_IFREG | 0o444, cmd_slice);
         }
     }
