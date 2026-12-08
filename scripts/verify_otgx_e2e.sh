@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="$PATH:/sbin:/usr/sbin"
 
 # ==============================================================================
 # Tinux TASK-047 Live Static x86_64-musl otgxd E2E Verification Harness
@@ -68,7 +69,7 @@ if command -v wsl >/dev/null 2>&1; then
     MSYS_NO_PATHCONV=1 wsl -d Ubuntu-24.04 -- mke2fs -t ext2 -b 4096 -I 128 -O filetype,sparse_super -m 0 -F -d "$WSL_STAGE" "$WSL_IMG"
     MSYS_NO_PATHCONV=1 wsl -d Ubuntu-24.04 -- e2fsck -fn "$WSL_IMG"
 elif command -v mke2fs >/dev/null 2>&1; then
-    mke2fs -t ext2 -b 4096 -I 128 -O filetype,sparse_super -m 0 -F -d "$DISK_STAGE" "$DISK_IMG" 96M
+    mke2fs -t ext2 -b 4096 -I 128 -O filetype,sparse_super -m 0 -F -d "$DISK_STAGE" "$DISK_IMG"
     e2fsck -fn "$DISK_IMG"
 else
     echo "[OTGX_E2E] FAIL: Neither wsl nor host mke2fs available to pack ext2 image." >&2

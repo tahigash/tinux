@@ -39,7 +39,7 @@ jobs:
         run: |
           python tools/gen_syscall_matrix.py --check
 
-      - name: Specification Integrity Check (TASK-001..040)
+      - name: Specification Integrity Check (TASK-001..047)
         run: |
           bash scripts/check_specs.sh
 
@@ -79,6 +79,14 @@ jobs:
       - name: Build AArch64 QEMU virt Kernel (TASK-040)
         run: |
           zig build -Darch=aarch64 -Dtask=TASK-040
+
+      - name: Build Phase 3 Full-PHY Kernel (TASK-045)
+        run: |
+          zig build -Dtask=TASK-045
+
+      - name: Build Phase 3 OTGX E2E Kernel (TASK-047)
+        run: |
+          zig build -Dtask=TASK-047
 
       - name: Run Host Unit Tests (zig build test)
         run: |
@@ -276,9 +284,47 @@ jobs:
       - name: Verify TASK-040 (AArch64 QEMU virt 512M DTB)
         run: TINUX_QEMU_MEM=512M bash scripts/verify_aarch64_qemu.sh 60
 
+  qemu-phase3-otgx:
+    name: QEMU Verification (Phase 3 x86_64 OTGX Full-PHY)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install QEMU, CPIO and e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 cpio e2fsprogs
+
+      - name: Verify TASK-041 (Nanosecond CLOCK_TAI, /dev/ptp0, Futex Timeouts & Scaling)
+        run: bash scripts/verify_qemu.sh TASK-041 60
+
+      - name: Verify TASK-042 (Multi-NIC, Virtual PHY 800G/PAM4/FEC, veth & L2 Bridge)
+        run: bash scripts/verify_qemu.sh TASK-042 60
+
+      - name: Verify TASK-043 (AF_NETLINK, SIOCETHTOOL, SIOCSHWTSTAMP & SO_TIMESTAMPING)
+        run: bash scripts/verify_qemu.sh TASK-043 60
+
+      - name: Verify TASK-044 (AF_PACKET, TPACKET_V3/V2 & Tinux Raw-PHY Errored Frames)
+        run: bash scripts/verify_qemu.sh TASK-044 60
+
+      - name: Verify TASK-045 (AF_XDP Zero-Copy UMEM/4-Ring, SYS_BPF & Native Split-Path)
+        run: bash scripts/verify_qemu.sh TASK-045 60
+
   ci-gate:
     name: Quality Gate (All Checks Passed)
-    needs: [guardrails, build, qemu-tests, qemu-phase2-core, qemu-phase2-sec-user, qemu-aarch64]
+    needs: [guardrails, build, qemu-tests, qemu-phase2-core, qemu-phase2-sec-user, qemu-phase3-otgx, qemu-aarch64]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -289,6 +335,7 @@ jobs:
              [ "${{ needs.qemu-tests.result }}" != "success" ] || \
              [ "${{ needs.qemu-phase2-core.result }}" != "success" ] || \
              [ "${{ needs.qemu-phase2-sec-user.result }}" != "success" ] || \
+             [ "${{ needs.qemu-phase3-otgx.result }}" != "success" ] || \
              [ "${{ needs.qemu-aarch64.result }}" != "success" ]; then
             echo "[ERROR] One or more quality gate jobs failed."
             exit 1
