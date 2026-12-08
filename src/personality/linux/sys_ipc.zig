@@ -6,6 +6,7 @@ const uaccess = @import("../../mm/uaccess.zig");
 const vmm = @import("../../mm/vmm.zig");
 const tty = @import("../../drivers/tty.zig");
 const timer = @import("../../drivers/timer.zig");
+const clock = @import("../../drivers/clock.zig");
 const vfs = @import("../../fs/vfs.zig");
 const pipe_mod = @import("../../fs/pipe.zig");
 const epoll = @import("../../fs/epoll.zig");
@@ -216,34 +217,27 @@ noinline fn handlePipe(num: u64, pipefd_ptr: usize, raw_flags: u32) isize {
     }
     const p_idx = pipe_mod.alloc() orelse return errno_mod.toReturn(.ENFILE);
 
-    var r_fd: ?usize = null;
-    var w_fd: ?usize = null;
-    for (&cur_task.fd_table, 0..) |*e, i| {
-        if (e.kind == .UNUSED) {
-            if (r_fd == null) {
-                r_fd = i;
-            } else if (w_fd == null) {
-                w_fd = i;
-                break;
-            }
-        }
-    }
-
-    if (r_fd == null or w_fd == null) {
+    const r_fd = vfs.allocFd(cur_task.fd_table, 0) orelse {
         pipe_mod.closeReader(p_idx);
         pipe_mod.closeWriter(p_idx);
         return errno_mod.toReturn(.EMFILE);
-    }
+    };
+    const w_fd = vfs.allocFd(cur_task.fd_table, r_fd + 1) orelse {
+        cur_task.fd_table[r_fd] = .{};
+        pipe_mod.closeReader(p_idx);
+        pipe_mod.closeWriter(p_idx);
+        return errno_mod.toReturn(.EMFILE);
+    };
 
     const cloexec = (flags & 0x80000) != 0;
-    cur_task.fd_table[r_fd.?] = .{
+    cur_task.fd_table[r_fd] = .{
         .kind = .PIPE_READ,
         .node_idx = p_idx,
         .flags = (flags & 0x800),
         .cloexec = cloexec,
         .ops = &sys_fs.PIPE_READ_OPS,
     };
-    cur_task.fd_table[w_fd.?] = .{
+    cur_task.fd_table[w_fd] = .{
         .kind = .PIPE_WRITE,
         .node_idx = p_idx,
         .flags = (flags & 0x800),
@@ -251,7 +245,7 @@ noinline fn handlePipe(num: u64, pipefd_ptr: usize, raw_flags: u32) isize {
         .ops = &sys_fs.PIPE_WRITE_OPS,
     };
 
-    const out_fds = [2]i32{ @intCast(r_fd.?), @intCast(w_fd.?) };
+    const out_fds = [2]i32{ @intCast(r_fd), @intCast(w_fd) };
     uaccess.writeStruct([2]i32, pipefd_ptr, &out_fds) catch return errno_mod.toReturn(.EFAULT);
     return 0;
 }
@@ -332,12 +326,75 @@ noinline fn handleFutex(frame: *SyscallFrame) linux.SyscallOutcome {
 
     switch (cmd) {
         futex.FUTEX_WAIT, futex.FUTEX_WAIT_BITSET => {
+            const bitset: u32 = if (cmd == futex.FUTEX_WAIT_BITSET)
+                @truncate(frame.r9)
+            else
+                futex.FUTEX_BITSET_MATCH_ANY;
+            if (bitset == 0) {
+                return .{ .ret = errno_mod.toReturn(.EINVAL) };
+            }
+
+            var has_deadline = false;
+            var deadline_ns: u64 = 0;
+            var already_expired = false;
+            const timeout_ptr = frame.r10;
+            if (timeout_ptr != 0) {
+                const ts = uaccess.readStruct(linux.LinuxTimespec, timeout_ptr) catch {
+                    return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                };
+                if (ts.tv_sec < 0 or ts.tv_nsec < 0 or ts.tv_nsec >= 1_000_000_000) {
+                    return .{ .ret = errno_mod.toReturn(.EINVAL) };
+                }
+                const req_ns: u64 = (@as(u64, @intCast(ts.tv_sec)) *| clock.NS_PER_SEC) +| @as(u64, @intCast(ts.tv_nsec));
+                const now_mono = clock.nowMonotonicNs();
+                has_deadline = true;
+
+                if (cmd == futex.FUTEX_WAIT) {
+                    if (req_ns == 0) {
+                        already_expired = true;
+                        deadline_ns = now_mono;
+                    } else {
+                        deadline_ns = now_mono +| req_ns;
+                    }
+                } else {
+                    // FUTEX_WAIT_BITSET uses absolute timeout
+                    if ((futex_op & futex.FUTEX_CLOCK_REALTIME) != 0) {
+                        const now_rt = clock.nowRealtimeNs();
+                        if (req_ns <= now_rt) {
+                            already_expired = true;
+                            deadline_ns = now_mono;
+                        } else {
+                            deadline_ns = now_mono +| (req_ns - now_rt);
+                        }
+                    } else {
+                        if (req_ns <= now_mono) {
+                            already_expired = true;
+                            deadline_ns = now_mono;
+                        } else {
+                            deadline_ns = req_ns;
+                        }
+                    }
+                }
+            }
+
             const cur_idx = task.currentTaskIndex();
             frame.rax = 0; // Return 0 upon wake without re-executing syscall
             cur_task.saved_frame = frame;
             cur_task.saved_trap_frame = null;
-            if (!futex.prepareWait(paddr, @bitCast(val), cur_idx, cur_task)) {
+            cur_task.futex_wait_frame = frame;
+            if (!futex.prepareWaitWithOptions(paddr, @bitCast(val), cur_idx, cur_task, bitset, has_deadline, deadline_ns)) {
+                cur_task.futex_wait_frame = null;
                 return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+            }
+            if (already_expired or (has_deadline and clock.nowMonotonicNs() >= deadline_ns)) {
+                futex.cancelWait(cur_idx);
+                task.storeState(cur_task, .RUNNING);
+                cur_task.wait_futex_paddr = 0;
+                cur_task.wait_futex_bitset = futex.FUTEX_BITSET_MATCH_ANY;
+                cur_task.futex_has_deadline = false;
+                cur_task.futex_deadline_ns = 0;
+                cur_task.futex_wait_frame = null;
+                return .{ .ret = errno_mod.toReturn(.ETIMEDOUT) };
             }
             if (sched.isSmpEnabled()) {
                 sched.blockAndSwitch(cur_idx, null);
@@ -346,8 +403,15 @@ noinline fn handleFutex(frame: *SyscallFrame) linux.SyscallOutcome {
             task.switchToTask(next_idx);
         },
         futex.FUTEX_WAKE, futex.FUTEX_WAKE_BITSET => {
+            const wake_bitset: u32 = if (cmd == futex.FUTEX_WAKE_BITSET)
+                @truncate(frame.r9)
+            else
+                futex.FUTEX_BITSET_MATCH_ANY;
+            if (wake_bitset == 0) {
+                return .{ .ret = errno_mod.toReturn(.EINVAL) };
+            }
             const max_wake: usize = @truncate(frame.rdx);
-            const woken = futex.wakeByPaddr(paddr, max_wake);
+            const woken = futex.wakeByPaddrBitset(paddr, max_wake, wake_bitset);
             return .{ .ret = @intCast(woken) };
         },
         futex.FUTEX_REQUEUE, futex.FUTEX_CMP_REQUEUE => {

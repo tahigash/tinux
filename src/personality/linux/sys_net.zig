@@ -1,15 +1,24 @@
 // Linux personality BSD socket and networking syscalls.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = @import("../../uapi/linux.zig");
 const errno_mod = @import("../../uapi/errno.zig");
 const timer = @import("../../drivers/timer.zig");
+const clock = @import("../../drivers/clock.zig");
 const uaccess = @import("../../mm/uaccess.zig");
+const heap = @import("../../mm/heap.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
 const vfs = @import("../../fs/vfs.zig");
+const epoll = @import("../../fs/epoll.zig");
 const procfs = @import("../../fs/procfs.zig");
 const socket = @import("../../net/socket.zig");
 const netstack = @import("../../net/netstack.zig");
 const tcp = @import("../../net/tcp.zig");
+const netdev = @import("../../net/netdev.zig");
+const phy = @import("../../net/phy.zig");
+const netlink = @import("../../net/netlink.zig");
+const af_packet = @import("../../net/af_packet.zig");
+const af_xdp = @import("../../net/af_xdp.zig");
 const task = @import("../../proc/task.zig");
 const sec_domain = @import("../../security/domain.zig");
 const sys_fs = @import("sys_fs.zig");
@@ -72,7 +81,9 @@ noinline fn handleSocket(domain: u16, sock_arg: u64, proto_arg: u64) isize {
     const is_nonblock = (flags & socket.SOCK_NONBLOCK) != 0;
     const is_cloexec = (flags & socket.SOCK_CLOEXEC) != 0;
 
-    if (domain != socket.AF_UNIX and domain != socket.AF_INET) {
+    if (domain != socket.AF_UNIX and domain != socket.AF_INET and
+        domain != socket.AF_NETLINK and domain != socket.AF_PACKET and domain != socket.AF_XDP)
+    {
         return errno_mod.toReturn(.EAFNOSUPPORT);
     }
     if (base_type != socket.SOCK_STREAM and base_type != socket.SOCK_DGRAM and base_type != socket.SOCK_RAW) {
@@ -83,9 +94,40 @@ noinline fn handleSocket(domain: u16, sock_arg: u64, proto_arg: u64) isize {
             return errno_mod.toReturn(.EPERM);
         }
     }
+    if (domain == socket.AF_PACKET) {
+        if (base_type != socket.SOCK_RAW and base_type != socket.SOCK_DGRAM) {
+            return errno_mod.toReturn(.EOPNOTSUPP);
+        }
+        if (!sec_domain.hasCap(cur_task.cred, sec_domain.CAP_NET_RAW)) {
+            return errno_mod.toReturn(.EPERM);
+        }
+    }
+    if (domain == socket.AF_NETLINK and base_type != socket.SOCK_RAW and base_type != socket.SOCK_DGRAM) {
+        return errno_mod.toReturn(.EOPNOTSUPP);
+    }
 
     const s_idx = socket.alloc(domain, base_type, is_nonblock) orelse return errno_mod.toReturn(.ENOBUFS);
     socket.sockets[s_idx].proto = proto;
+
+    if (domain == socket.AF_NETLINK) {
+        const nl_idx = netlink.alloc(proto) orelse {
+            _ = socket.close(s_idx);
+            return errno_mod.toReturn(.ENOBUFS);
+        };
+        socket.sockets[s_idx].netlink_idx = nl_idx;
+    } else if (domain == socket.AF_PACKET) {
+        const pkt_idx = af_packet.alloc(s_idx, base_type, @truncate(proto)) orelse {
+            _ = socket.close(s_idx);
+            return errno_mod.toReturn(.ENOBUFS);
+        };
+        socket.sockets[s_idx].packet_idx = pkt_idx;
+    } else if (domain == socket.AF_XDP) {
+        const x_idx = af_xdp.alloc(s_idx) orelse {
+            _ = socket.close(s_idx);
+            return errno_mod.toReturn(.ENOBUFS);
+        };
+        socket.sockets[s_idx].xdp_idx = x_idx;
+    }
     if (vfs.allocFd(&cur_task.fd_table, 0)) |fd| {
         cur_task.fd_table[fd] = .{
             .kind = .SOCKET,
@@ -128,6 +170,31 @@ noinline fn handleBind(fd: usize, addr_ptr: usize, addr_len: usize) isize {
     } else if (dom == socket.AF_UNIX) {
         const sun = readUnixSun(addr_ptr, addr_len) catch return errno_mod.toReturn(.EFAULT);
         socket.bindUnix(s_idx, unixPathSlice(&sun, addr_len)) catch |err| return errno_mod.toReturn(err);
+        return 0;
+    } else if (dom == socket.AF_NETLINK) {
+        if (addr_len < @sizeOf(linux.SockAddrNl)) return errno_mod.toReturn(.EINVAL);
+        const sa = uaccess.readStruct(linux.SockAddrNl, addr_ptr) catch return errno_mod.toReturn(.EFAULT);
+        if (sa.nl_family != socket.AF_NETLINK) return errno_mod.toReturn(.EINVAL);
+        const nl_idx = socket.sockets[s_idx].netlink_idx orelse return errno_mod.toReturn(.EBADF);
+        netlink.bind(nl_idx, sa.nl_pid, sa.nl_groups);
+        socket.sockets[s_idx].state = .BOUND;
+        return 0;
+    } else if (dom == socket.AF_PACKET) {
+        if (addr_len < @sizeOf(linux.SockAddrLl)) return errno_mod.toReturn(.EINVAL);
+        const sll = uaccess.readStruct(linux.SockAddrLl, addr_ptr) catch return errno_mod.toReturn(.EFAULT);
+        if (sll.sll_family != socket.AF_PACKET) return errno_mod.toReturn(.EINVAL);
+        const pkt_idx = socket.sockets[s_idx].packet_idx orelse return errno_mod.toReturn(.EBADF);
+        af_packet.bind(pkt_idx, sll) catch |err| return errno_mod.toReturn(err);
+        socket.sockets[s_idx].bound_ifindex = if (sll.sll_ifindex > 0) @intCast(sll.sll_ifindex) else 0;
+        socket.sockets[s_idx].state = .BOUND;
+        return 0;
+    } else if (dom == socket.AF_XDP) {
+        if (addr_len < @sizeOf(linux.SockaddrXdp)) return errno_mod.toReturn(.EINVAL);
+        const sxdp = uaccess.readStruct(linux.SockaddrXdp, addr_ptr) catch return errno_mod.toReturn(.EFAULT);
+        const x_idx = socket.sockets[s_idx].xdp_idx orelse return errno_mod.toReturn(.EBADF);
+        af_xdp.bind(x_idx, sxdp) catch |err| return errno_mod.toReturn(err);
+        socket.sockets[s_idx].bound_ifindex = sxdp.sxdp_ifindex;
+        socket.sockets[s_idx].state = .BOUND;
         return 0;
     }
     return errno_mod.toReturn(.EINVAL);
@@ -220,6 +287,7 @@ noinline fn handleAccept(num: u64, frame: *SyscallFrame) linux.SyscallOutcome {
 
         if (accepted_opt) |conn_idx| {
             if (vfs.allocFd(&cur_task.fd_table, 0)) |new_fd| {
+                socket.sockets[conn_idx].nonblock = child_nonblock;
                 cur_task.fd_table[new_fd] = .{
                     .kind = .SOCKET,
                     .node_idx = conn_idx,
@@ -228,7 +296,6 @@ noinline fn handleAccept(num: u64, frame: *SyscallFrame) linux.SyscallOutcome {
                     .flags = if (child_nonblock) vfs.O_NONBLOCK else 0,
                     .ops = &sys_fs.SOCKET_OPS,
                 };
-                socket.sockets[conn_idx].nonblock = child_nonblock;
                 writePeerSockAddr(conn_idx, addr_ptr, addr_len_ptr);
                 return .{ .ret = @intCast(new_fd) };
             }
@@ -236,8 +303,10 @@ noinline fn handleAccept(num: u64, frame: *SyscallFrame) linux.SyscallOutcome {
             return .{ .ret = errno_mod.toReturn(.EMFILE) };
         }
         if (listener_nonblock) {
+            epoll.clearEdgeForObject(.SOCKET, l_idx, linux.EPOLLIN);
             return .{ .ret = errno_mod.toReturn(.EAGAIN) };
         }
+        epoll.clearEdgeForObject(.SOCKET, l_idx, linux.EPOLLIN);
         if (!shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_ACCEPT, l_idx, linux.EPOLLIN)) {
             return .block;
         }
@@ -360,6 +429,108 @@ noinline fn handleConnect(fd: usize, addr_ptr: usize, addr_len: usize) isize {
     return errno_mod.toReturn(.EINVAL);
 }
 
+const SendCmsgData = struct {
+    txtime_ns: u64 = 0,
+    has_txtime: bool = false,
+    phy_meta: ?phy.PhyFrameMeta = null,
+};
+
+const RxAncillary = struct {
+    has_pkt: bool = false,
+    phy_meta: phy.PhyFrameMeta = .{},
+    sw_ts_ns: u64 = 0,
+    hw_ts_ns: u64 = 0,
+    ifindex: u32 = 0,
+    auxdata_enabled: bool = false,
+    pkt_len: usize = 0,
+    snap_len: usize = 0,
+    src_ip: [4]u8 = .{ 0, 0, 0, 0 },
+};
+
+fn parseSendCmsgs(msg_control: usize, msg_controllen: usize) uaccess.AccessError!SendCmsgData {
+    var out = SendCmsgData{};
+    if (msg_control == 0 or msg_controllen < @sizeOf(linux.Cmsghdr)) return out;
+    const ctrl_len = @min(msg_controllen, 1024);
+    var cbuf: [1024]u8 = undefined;
+    try uaccess.copyFromUser(cbuf[0..ctrl_len], msg_control);
+
+    var pos: usize = 0;
+    while (pos + @sizeOf(linux.Cmsghdr) <= ctrl_len) {
+        const chdr = @as(*align(1) const linux.Cmsghdr, @ptrCast(&cbuf[pos])).*;
+        if (chdr.cmsg_len < @sizeOf(linux.Cmsghdr) or pos + chdr.cmsg_len > ctrl_len) break;
+        const payload = cbuf[pos + @sizeOf(linux.Cmsghdr) .. pos + chdr.cmsg_len];
+        if (chdr.cmsg_level == socket.SOL_SOCKET and chdr.cmsg_type == linux.SCM_TXTIME and payload.len >= 8) {
+            out.txtime_ns = std.mem.readInt(u64, payload[0..8], .little);
+            out.has_txtime = true;
+        } else if (chdr.cmsg_level == socket.SOL_PACKET and chdr.cmsg_type == linux.SCM_TINUX_PHY_TX and payload.len >= @sizeOf(phy.PhyFrameMeta)) {
+            out.phy_meta = @as(*align(1) const phy.PhyFrameMeta, @ptrCast(payload.ptr)).*;
+        }
+        const step = linux.cmsgAlign(chdr.cmsg_len);
+        if (step == 0) break;
+        pos += step;
+    }
+    return out;
+}
+
+const CmsgWriter = struct {
+    user_base: usize,
+    cap: usize,
+    pos: usize = 0,
+    trunc: bool = false,
+
+    fn append(self: *CmsgWriter, level: i32, cmsg_type: i32, payload: []const u8) void {
+        if (self.user_base == 0 or self.cap == 0) return;
+        const raw_len = @sizeOf(linux.Cmsghdr) + payload.len;
+        if (self.pos + raw_len > self.cap) {
+            self.trunc = true;
+            return;
+        }
+        const chdr = linux.Cmsghdr{
+            .cmsg_len = raw_len,
+            .cmsg_level = level,
+            .cmsg_type = cmsg_type,
+        };
+        uaccess.copyToUser(self.user_base + self.pos, std.mem.asBytes(&chdr)) catch {
+            self.trunc = true;
+            return;
+        };
+        if (payload.len > 0) {
+            uaccess.copyToUser(self.user_base + self.pos + @sizeOf(linux.Cmsghdr), payload) catch {
+                self.trunc = true;
+                return;
+            };
+        }
+        const aligned_len = linux.cmsgAlign(raw_len);
+        const end_pos = @min(self.pos + aligned_len, self.cap);
+        if (end_pos > self.pos + raw_len) {
+            var zeros: [16]u8 = @splat(0);
+            const pad = @min(end_pos - (self.pos + raw_len), zeros.len);
+            uaccess.copyToUser(self.user_base + self.pos + raw_len, zeros[0..pad]) catch {};
+        }
+        self.pos = end_pos;
+    }
+};
+
+fn writeTimestampingCmsg(cw: *CmsgWriter, so_ts: u32, sw_ns: u64, hw_ns: u64) void {
+    if (so_ts == 0) return;
+    var ts: [3]linux.LinuxTimespec = .{ .{}, .{}, .{} };
+    const eff_sw = if (sw_ns != 0) sw_ns else clock.nowRealtimeNs();
+    if ((so_ts & (linux.SOF_TIMESTAMPING_SOFTWARE | linux.SOF_TIMESTAMPING_RX_SOFTWARE | linux.SOF_TIMESTAMPING_TX_SOFTWARE)) != 0) {
+        ts[0] = .{
+            .tv_sec = @intCast(eff_sw / clock.NS_PER_SEC),
+            .tv_nsec = @intCast(eff_sw % clock.NS_PER_SEC),
+        };
+    }
+    if ((so_ts & (linux.SOF_TIMESTAMPING_RAW_HARDWARE | linux.SOF_TIMESTAMPING_RX_HARDWARE | linux.SOF_TIMESTAMPING_TX_HARDWARE)) != 0) {
+        const eff_hw = if (hw_ns != 0) hw_ns else clock.nowPhcNs();
+        ts[2] = .{
+            .tv_sec = @intCast(eff_hw / clock.NS_PER_SEC),
+            .tv_nsec = @intCast(eff_hw % clock.NS_PER_SEC),
+        };
+    }
+    cw.append(socket.SOL_SOCKET, linux.SCM_TIMESTAMPING, std.mem.asBytes(&ts));
+}
+
 noinline fn sendSliceToSocket(
     cur_task: *task.Task,
     fd: usize,
@@ -367,6 +538,7 @@ noinline fn sendSliceToSocket(
     len: usize,
     dest_addr_ptr: usize,
     dest_addr_len: usize,
+    cmsg_data: ?SendCmsgData,
 ) isize {
     if (fd >= vfs.MAX_OPEN_FILES or cur_task.fd_table[fd].kind == .UNUSED) {
         return errno_mod.toReturn(.EBADF);
@@ -374,12 +546,80 @@ noinline fn sendSliceToSocket(
     if (cur_task.fd_table[fd].kind != .SOCKET) {
         return errno_mod.toReturn(.ENOTSOCK);
     }
+
+    const s_idx = if (cur_task.fd_table[fd].sock_idx != 0) cur_task.fd_table[fd].sock_idx else cur_task.fd_table[fd].node_idx;
+    const dom = socket.sockets[s_idx].domain;
+
+    if (dom == socket.AF_XDP) {
+        const x_idx = socket.sockets[s_idx].xdp_idx orelse return errno_mod.toReturn(.EBADF);
+        _ = af_xdp.kickTx(x_idx, socket.sockets[s_idx].so_nofcs) catch |err| return errno_mod.toReturn(err);
+        return 0;
+    }
+
+    if (dom == socket.AF_PACKET) {
+        const pkt_idx = socket.sockets[s_idx].packet_idx orelse return errno_mod.toReturn(.EBADF);
+        var dest_sll: ?linux.SockAddrLl = null;
+        if (dest_addr_ptr != 0 and dest_addr_len >= @sizeOf(linux.SockAddrLl)) {
+            dest_sll = uaccess.readStruct(linux.SockAddrLl, dest_addr_ptr) catch return errno_mod.toReturn(.EFAULT);
+        }
+        var tx_meta: ?phy.PhyFrameMeta = if (cmsg_data) |cm| cm.phy_meta else null;
+        if (cmsg_data) |cm| {
+            if (cm.has_txtime) {
+                var m = tx_meta orelse phy.PhyFrameMeta{};
+                m.hw_ts_ns = cm.txtime_ns;
+                tx_meta = m;
+            }
+        }
+        if (len == 0) {
+            const n = af_packet.send(pkt_idx, &[_]u8{}, dest_sll, tx_meta, socket.sockets[s_idx].so_nofcs) catch |err| {
+                return errno_mod.toReturn(err);
+            };
+            return @intCast(n);
+        }
+        if (len > phy.MAX_JUMBO_WIRE_BYTES) return errno_mod.toReturn(.EINVAL);
+        if (!uaccess.validateUserRead(buf_ptr, len)) return errno_mod.toReturn(.EFAULT);
+        var kstack_buf: [2048]u8 = undefined;
+        var heap_buf_opt: ?[]u8 = null;
+        defer if (heap_buf_opt) |hb| heap.allocator().free(hb);
+        const pkt_slice: []u8 = if (len <= kstack_buf.len)
+            kstack_buf[0..len]
+        else blk: {
+            const hb = heap.allocator().alloc(u8, len) catch return errno_mod.toReturn(.ENOMEM);
+            heap_buf_opt = hb;
+            break :blk hb;
+        };
+        uaccess.copyFromUser(pkt_slice, buf_ptr) catch return errno_mod.toReturn(.EFAULT);
+        const sent_n = af_packet.send(pkt_idx, pkt_slice, dest_sll, tx_meta, socket.sockets[s_idx].so_nofcs) catch |err| {
+            return errno_mod.toReturn(err);
+        };
+        return @intCast(sent_n);
+    }
+
     if (len == 0) return 0;
     if (!uaccess.validateUserRead(buf_ptr, len)) {
         return errno_mod.toReturn(.EFAULT);
     }
 
-    const s_idx = if (cur_task.fd_table[fd].sock_idx != 0) cur_task.fd_table[fd].sock_idx else cur_task.fd_table[fd].node_idx;
+    if (dom == socket.AF_NETLINK) {
+        const nl_idx = socket.sockets[s_idx].netlink_idx orelse return errno_mod.toReturn(.EBADF);
+        if (len > 16384) return errno_mod.toReturn(.EINVAL);
+        var nl_stack: [2048]u8 = undefined;
+        var nl_heap: ?[]u8 = null;
+        defer if (nl_heap) |hb| heap.allocator().free(hb);
+        const nl_slice: []u8 = if (len <= nl_stack.len)
+            nl_stack[0..len]
+        else blk: {
+            const hb = heap.allocator().alloc(u8, len) catch return errno_mod.toReturn(.ENOMEM);
+            nl_heap = hb;
+            break :blk hb;
+        };
+        uaccess.copyFromUser(nl_slice, buf_ptr) catch return errno_mod.toReturn(.EFAULT);
+        const n = netlink.handleRequest(nl_idx, nl_slice) catch |err| return errno_mod.toReturn(err);
+        task.wakeSocketReadWaiters(s_idx);
+        task.wakeEpollWaiters();
+        return @intCast(n);
+    }
+
     if (socket.sockets[s_idx].state == .CONNECTING) {
         _ = socket.pollMask(s_idx);
         if (socket.sockets[s_idx].state == .CONNECTING) return errno_mod.toReturn(.EAGAIN);
@@ -448,8 +688,15 @@ noinline fn sendSliceToSocket(
             if (cur_st.reset or cur_st.timed_out) {
                 return if (sent > 0) @intCast(sent) else errno_mod.toReturn(.ECONNRESET);
             }
+            if (cur_st.state != .ESTABLISHED and cur_st.state != .CLOSE_WAIT) {
+                return if (sent > 0) @intCast(sent) else errno_mod.toReturn(.EPIPE);
+            }
             if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
-                return if (sent > 0) @intCast(sent) else errno_mod.toReturn(.EAGAIN);
+                if (sent == 0) {
+                    epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLOUT);
+                    return errno_mod.toReturn(.EAGAIN);
+                }
+                return @intCast(sent);
             }
             if (wait_iters >= 400) {
                 return if (sent > 0) @intCast(sent) else errno_mod.toReturn(.ETIMEDOUT);
@@ -468,7 +715,7 @@ noinline fn sendSliceToSocket(
 }
 
 noinline fn handleSendto(frame: *SyscallFrame) isize {
-    return sendSliceToSocket(task.currentTask(), frame.rdi, frame.rsi, frame.rdx, frame.r8, frame.r9);
+    return sendSliceToSocket(task.currentTask(), frame.rdi, frame.rsi, frame.rdx, frame.r8, frame.r9, null);
 }
 
 noinline fn recvSliceFromSocket(
@@ -478,6 +725,8 @@ noinline fn recvSliceFromSocket(
     len: usize,
     src_addr_ptr: usize,
     addrlen_ptr: usize,
+    flags: u32,
+    anc_out: ?*RxAncillary,
 ) linux.SyscallOutcome {
     if (fd >= vfs.MAX_OPEN_FILES or cur_task.fd_table[fd].kind == .UNUSED) {
         return .{ .ret = errno_mod.toReturn(.EBADF) };
@@ -491,6 +740,94 @@ noinline fn recvSliceFromSocket(
     }
 
     const s_idx = if (cur_task.fd_table[fd].sock_idx != 0) cur_task.fd_table[fd].sock_idx else cur_task.fd_table[fd].node_idx;
+    const is_nonblock = socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0 or (flags & linux.MSG_DONTWAIT) != 0;
+    const is_peek = (flags & linux.MSG_PEEK) != 0;
+    const sock_ready_mask = linux.EPOLLIN | linux.EPOLLHUP | linux.EPOLLERR | linux.EPOLLRDHUP;
+
+    if (socket.sockets[s_idx].domain == socket.AF_NETLINK) {
+        const nl_idx = socket.sockets[s_idx].netlink_idx orelse return .{ .ret = errno_mod.toReturn(.EBADF) };
+        const cap_len = @min(len, 16384);
+        var nl_stack: [2048]u8 = undefined;
+        var nl_heap: ?[]u8 = null;
+        defer if (nl_heap) |hb| heap.allocator().free(hb);
+        const dst_slice: []u8 = if (cap_len <= nl_stack.len)
+            nl_stack[0..cap_len]
+        else blk: {
+            const hb = heap.allocator().alloc(u8, cap_len) catch return .{ .ret = errno_mod.toReturn(.ENOMEM) };
+            nl_heap = hb;
+            break :blk hb;
+        };
+        while (true) {
+            if (netlink.recv(nl_idx, dst_slice, is_peek)) |n| {
+                uaccess.copyToUser(buf_ptr, dst_slice[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                if (src_addr_ptr != 0 and addrlen_ptr != 0) {
+                    const sa = linux.SockAddrNl{ .nl_family = socket.AF_NETLINK, .nl_pid = 0, .nl_groups = 0 };
+                    const out_len: u32 = @sizeOf(linux.SockAddrNl);
+                    uaccess.writeStruct(linux.SockAddrNl, src_addr_ptr, &sa) catch {};
+                    uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
+                }
+                if ((netlink.pollMask(nl_idx) & linux.EPOLLIN) == 0) {
+                    epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                }
+                return .{ .ret = @intCast(n) };
+            }
+            epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+            if (is_nonblock) return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+            if (shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_READ, s_idx, sock_ready_mask)) continue;
+            return .block;
+        }
+    }
+
+    if (socket.sockets[s_idx].domain == socket.AF_PACKET) {
+        const pkt_idx = socket.sockets[s_idx].packet_idx orelse return .{ .ret = errno_mod.toReturn(.EBADF) };
+        af_packet.ensureTapBoundIfUnbound(pkt_idx);
+        const cap_len = @min(len, phy.MAX_JUMBO_WIRE_BYTES);
+        var pkt_stack: [2048]u8 = undefined;
+        var pkt_heap: ?[]u8 = null;
+        defer if (pkt_heap) |hb| heap.allocator().free(hb);
+        const dst_slice: []u8 = if (cap_len <= pkt_stack.len)
+            pkt_stack[0..cap_len]
+        else blk: {
+            const hb = heap.allocator().alloc(u8, cap_len) catch return .{ .ret = errno_mod.toReturn(.ENOMEM) };
+            pkt_heap = hb;
+            break :blk hb;
+        };
+        while (true) {
+            if (comptime builtin.os.tag == .freestanding) {
+                if (virtio_net.isPollingMode()) virtio_net.pollRx();
+            }
+            if (af_packet.recv(pkt_idx, dst_slice, is_peek)) |popped| {
+                const copy_n = @min(cap_len, popped.len);
+                uaccess.copyToUser(buf_ptr, dst_slice[0..copy_n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                if (src_addr_ptr != 0 and addrlen_ptr != 0) {
+                    const out_len: u32 = @sizeOf(linux.SockAddrLl);
+                    uaccess.writeStruct(linux.SockAddrLl, src_addr_ptr, &popped.sll) catch {};
+                    uaccess.writeStruct(u32, addrlen_ptr, &out_len) catch {};
+                }
+                if (anc_out) |anc| {
+                    anc.* = .{
+                        .has_pkt = true,
+                        .phy_meta = popped.meta,
+                        .sw_ts_ns = popped.sw_ts_ns,
+                        .hw_ts_ns = popped.meta.hw_ts_ns,
+                        .ifindex = popped.ifindex,
+                        .auxdata_enabled = popped.auxdata_enabled,
+                        .pkt_len = popped.len,
+                        .snap_len = copy_n,
+                    };
+                }
+                if ((af_packet.pollMask(pkt_idx) & linux.EPOLLIN) == 0) {
+                    epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                }
+                return .{ .ret = @intCast(copy_n) };
+            }
+            epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+            if (is_nonblock) return .{ .ret = errno_mod.toReturn(.EAGAIN) };
+            if (shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_READ, s_idx, sock_ready_mask)) continue;
+            return .block;
+        }
+    }
+
     if (socket.sockets[s_idx].state == .CONNECTING) {
         _ = socket.pollMask(s_idx);
         if (socket.sockets[s_idx].state == .CONNECTING) return .{ .ret = errno_mod.toReturn(.EAGAIN) };
@@ -501,16 +838,31 @@ noinline fn recvSliceFromSocket(
     var kbuf: [4096]u8 = undefined;
     const chunk = @min(len, kbuf.len);
 
-    const sock_ready_mask = linux.EPOLLIN | linux.EPOLLHUP | linux.EPOLLERR | linux.EPOLLRDHUP;
     while (true) {
         if (socket.sockets[s_idx].sock_type == socket.SOCK_DGRAM and socket.sockets[s_idx].proto != 1) {
             if (virtio_net.isPollingMode()) virtio_net.pollRx();
             var s = &socket.sockets[s_idx];
             if (s.dgram_ready) {
+                const rb = s.rx_buf orelse {
+                    s.dgram_ready = false;
+                    s.rx_count = 0;
+                    continue;
+                };
                 const n = @min(chunk, s.dgram_len);
-                uaccess.copyToUser(buf_ptr, s.rx_buf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
-                s.dgram_ready = false;
-                s.rx_count = 0;
+                uaccess.copyToUser(buf_ptr, rb[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                if (anc_out) |anc| {
+                    anc.* = .{
+                        .sw_ts_ns = s.last_rx_sw_ts_ns,
+                        .hw_ts_ns = s.last_rx_hw_ts_ns,
+                        .ifindex = if (s.bound_ifindex != 0) s.bound_ifindex else 1,
+                        .src_ip = s.last_rx_ip,
+                    };
+                }
+                if (!is_peek) {
+                    s.dgram_ready = false;
+                    s.rx_count = 0;
+                    epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                }
                 if (src_addr_ptr != 0 and addrlen_ptr != 0) {
                     const sin_out = linux.SockAddrIn{
                         .sin_family = socket.AF_INET,
@@ -523,7 +875,8 @@ noinline fn recvSliceFromSocket(
                 }
                 return .{ .ret = @intCast(n) };
             }
-            if (s.nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
+            epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+            if (is_nonblock) {
                 return .{ .ret = errno_mod.toReturn(.EAGAIN) };
             }
             if (shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_READ, s_idx, sock_ready_mask)) {
@@ -564,6 +917,10 @@ noinline fn recvSliceFromSocket(
                 switch (tcp.kernelRecv(conn_idx, kbuf[0..chunk])) {
                     .bytes => |n| {
                         uaccess.copyToUser(buf_ptr, kbuf[0..n]) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
+                        const cur_st = tcp.kernelConnStatus(conn_idx);
+                        if (cur_st.rx_len == 0 and !cur_st.peer_fin and cur_st.state != .CLOSED) {
+                            epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                        }
                         if (src_addr_ptr != 0 and addrlen_ptr != 0) {
                             const sin_out = linux.SockAddrIn{
                                 .sin_family = socket.AF_INET,
@@ -579,7 +936,8 @@ noinline fn recvSliceFromSocket(
                     .eof => return .{ .ret = 0 },
                     .reset => return .{ .ret = errno_mod.toReturn(.ECONNRESET) },
                     .would_block => {
-                        if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
+                        epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                        if (is_nonblock) {
                             return .{ .ret = errno_mod.toReturn(.EAGAIN) };
                         }
                         if (tries >= 400) return .{ .ret = errno_mod.toReturn(.ETIMEDOUT) };
@@ -608,7 +966,8 @@ noinline fn recvSliceFromSocket(
             },
             .eof => return .{ .ret = 0 },
             .would_block => {
-                if (socket.sockets[s_idx].nonblock or (cur_task.fd_table[fd].flags & vfs.O_NONBLOCK) != 0) {
+                epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                if (is_nonblock) {
                     return .{ .ret = errno_mod.toReturn(.EAGAIN) };
                 }
                 if (shouldRetryAfterSocketWait(cur_task, .WAITING_SOCK_READ, s_idx, sock_ready_mask)) {
@@ -621,7 +980,7 @@ noinline fn recvSliceFromSocket(
 }
 
 noinline fn handleRecvfrom(frame: *SyscallFrame) linux.SyscallOutcome {
-    return recvSliceFromSocket(task.currentTask(), frame.rdi, frame.rsi, frame.rdx, frame.r8, frame.r9);
+    return recvSliceFromSocket(task.currentTask(), frame.rdi, frame.rsi, frame.rdx, frame.r8, frame.r9, @truncate(frame.r10), null);
 }
 
 noinline fn handleSendmsg(frame: *SyscallFrame) isize {
@@ -636,10 +995,56 @@ noinline fn handleSendmsg(frame: *SyscallFrame) isize {
     }
     const msg = uaccess.readStruct(linux.LinuxMsghdr, msg_ptr) catch return errno_mod.toReturn(.EFAULT);
     if (msg.msg_iovlen > 64) return errno_mod.toReturn(.EINVAL);
-    if (msg.msg_iovlen == 0) return 0;
+    const cmsg_data = parseSendCmsgs(msg.msg_control, msg.msg_controllen) catch return errno_mod.toReturn(.EFAULT);
+
+    const s_idx = if (cur_task.fd_table[fd].sock_idx != 0) cur_task.fd_table[fd].sock_idx else cur_task.fd_table[fd].node_idx;
+    if (msg.msg_iovlen == 0) {
+        if (socket.sockets[s_idx].domain == socket.AF_PACKET or socket.sockets[s_idx].domain == socket.AF_XDP) {
+            return sendSliceToSocket(cur_task, fd, 0, 0, msg.msg_name, msg.msg_namelen, cmsg_data);
+        }
+        return 0;
+    }
     const iov_bytes = std.math.mul(usize, msg.msg_iovlen, @sizeOf(linux.LinuxIovec)) catch return errno_mod.toReturn(.EINVAL);
     if (!uaccess.validateUserRead(msg.msg_iov, iov_bytes)) {
         return errno_mod.toReturn(.EFAULT);
+    }
+
+    // For multi-iovec datagram/packet/netlink sends, coalesce into one frame when iovlen > 1
+    if (msg.msg_iovlen > 1 and (socket.sockets[s_idx].domain == socket.AF_PACKET or socket.sockets[s_idx].domain == socket.AF_NETLINK)) {
+        var total_len: usize = 0;
+        var k: usize = 0;
+        while (k < msg.msg_iovlen) : (k += 1) {
+            const iov = uaccess.readStruct(linux.LinuxIovec, msg.msg_iov + k * @sizeOf(linux.LinuxIovec)) catch return errno_mod.toReturn(.EFAULT);
+            total_len = std.math.add(usize, total_len, iov.iov_len) catch return errno_mod.toReturn(.EINVAL);
+        }
+        if (total_len == 0) {
+            return sendSliceToSocket(cur_task, fd, 0, 0, msg.msg_name, msg.msg_namelen, cmsg_data);
+        }
+        if (total_len > 16384) return errno_mod.toReturn(.EINVAL);
+        const coal = heap.allocator().alloc(u8, total_len) catch return errno_mod.toReturn(.ENOMEM);
+        defer heap.allocator().free(coal);
+        var off: usize = 0;
+        k = 0;
+        while (k < msg.msg_iovlen) : (k += 1) {
+            const iov = uaccess.readStruct(linux.LinuxIovec, msg.msg_iov + k * @sizeOf(linux.LinuxIovec)) catch return errno_mod.toReturn(.EFAULT);
+            if (iov.iov_len == 0) continue;
+            uaccess.copyFromUser(coal[off .. off + iov.iov_len], iov.iov_base) catch return errno_mod.toReturn(.EFAULT);
+            off += iov.iov_len;
+        }
+        if (socket.sockets[s_idx].domain == socket.AF_NETLINK) {
+            const nl_idx = socket.sockets[s_idx].netlink_idx orelse return errno_mod.toReturn(.EBADF);
+            const n = netlink.handleRequest(nl_idx, coal) catch |err| return errno_mod.toReturn(err);
+            task.wakeSocketReadWaiters(s_idx);
+            task.wakeEpollWaiters();
+            return @intCast(n);
+        }
+        const pkt_idx = socket.sockets[s_idx].packet_idx orelse return errno_mod.toReturn(.EBADF);
+        var dest_sll: ?linux.SockAddrLl = null;
+        if (msg.msg_name != 0 and msg.msg_namelen >= @sizeOf(linux.SockAddrLl)) {
+            dest_sll = uaccess.readStruct(linux.SockAddrLl, msg.msg_name) catch return errno_mod.toReturn(.EFAULT);
+        }
+        const n = af_packet.send(pkt_idx, coal, dest_sll, cmsg_data.phy_meta, socket.sockets[s_idx].so_nofcs) catch |err| return errno_mod.toReturn(err);
+        return @intCast(n);
     }
 
     var total: usize = 0;
@@ -649,7 +1054,7 @@ noinline fn handleSendmsg(frame: *SyscallFrame) isize {
             return errno_mod.toReturn(.EFAULT);
         };
         if (iov.iov_len == 0) continue;
-        const r = sendSliceToSocket(cur_task, fd, iov.iov_base, iov.iov_len, msg.msg_name, msg.msg_namelen);
+        const r = sendSliceToSocket(cur_task, fd, iov.iov_base, iov.iov_len, msg.msg_name, msg.msg_namelen, cmsg_data);
         if (r < 0) {
             return if (total > 0) @intCast(total) else r;
         }
@@ -663,6 +1068,7 @@ noinline fn handleRecvmsg(frame: *SyscallFrame) linux.SyscallOutcome {
     const cur_task = task.currentTask();
     const fd = frame.rdi;
     const msg_ptr = frame.rsi;
+    const msg_call_flags: u32 = @truncate(frame.rdx);
     if (fd >= vfs.MAX_OPEN_FILES or cur_task.fd_table[fd].kind == .UNUSED) {
         return .{ .ret = errno_mod.toReturn(.EBADF) };
     }
@@ -676,6 +1082,7 @@ noinline fn handleRecvmsg(frame: *SyscallFrame) linux.SyscallOutcome {
     if (msg.msg_iovlen > 64) return .{ .ret = errno_mod.toReturn(.EINVAL) };
     if (msg.msg_iovlen == 0) {
         msg.msg_flags = 0;
+        msg.msg_controllen = 0;
         uaccess.writeStruct(linux.LinuxMsghdr, msg_ptr, &msg) catch return .{ .ret = errno_mod.toReturn(.EFAULT) };
         return .{ .ret = 0 };
     }
@@ -684,7 +1091,9 @@ noinline fn handleRecvmsg(frame: *SyscallFrame) linux.SyscallOutcome {
         return .{ .ret = errno_mod.toReturn(.EFAULT) };
     }
 
+    const s_idx = if (cur_task.fd_table[fd].sock_idx != 0) cur_task.fd_table[fd].sock_idx else cur_task.fd_table[fd].node_idx;
     const addrlen_user_ptr: usize = if (msg.msg_name != 0) msg_ptr + @offsetOf(linux.LinuxMsghdr, "msg_namelen") else 0;
+    var anc = RxAncillary{};
     var total: usize = 0;
     var i: usize = 0;
     while (i < msg.msg_iovlen) : (i += 1) {
@@ -694,7 +1103,7 @@ noinline fn handleRecvmsg(frame: *SyscallFrame) linux.SyscallOutcome {
         if (iov.iov_len == 0) continue;
         const a_ptr = if (total == 0) msg.msg_name else 0;
         const al_ptr = if (total == 0) addrlen_user_ptr else 0;
-        const out = recvSliceFromSocket(cur_task, fd, iov.iov_base, iov.iov_len, a_ptr, al_ptr);
+        const out = recvSliceFromSocket(cur_task, fd, iov.iov_base, iov.iov_len, a_ptr, al_ptr, msg_call_flags, if (total == 0) &anc else null);
         switch (out) {
             .block => {
                 if (total == 0) return .block;
@@ -709,14 +1118,53 @@ noinline fn handleRecvmsg(frame: *SyscallFrame) linux.SyscallOutcome {
                 if (r == 0) break;
                 total += @intCast(r);
                 if (r < iov.iov_len) break;
-                // Only read 1 chunk on DGRAM sockets; stream sockets can drain further if non-blocking
-                const s_idx = if (cur_task.fd_table[fd].sock_idx != 0) cur_task.fd_table[fd].sock_idx else cur_task.fd_table[fd].node_idx;
-                if (socket.sockets[s_idx].sock_type == socket.SOCK_DGRAM) break;
+                if (socket.sockets[s_idx].sock_type == socket.SOCK_DGRAM or
+                    socket.sockets[s_idx].domain == socket.AF_PACKET or
+                    socket.sockets[s_idx].domain == socket.AF_NETLINK)
+                {
+                    break;
+                }
             },
         }
     }
-    const zero_flags: i32 = 0;
-    uaccess.writeStruct(i32, msg_ptr + @offsetOf(linux.LinuxMsghdr, "msg_flags"), &zero_flags) catch {};
+
+    var cw = CmsgWriter{
+        .user_base = msg.msg_control,
+        .cap = msg.msg_controllen,
+    };
+    if (msg.msg_control != 0 and msg.msg_controllen > 0) {
+        const sock = &socket.sockets[s_idx];
+        if (sock.so_timestamping != 0) {
+            writeTimestampingCmsg(&cw, sock.so_timestamping, anc.sw_ts_ns, anc.hw_ts_ns);
+        }
+        if (anc.has_pkt) {
+            if (anc.auxdata_enabled) {
+                const aux = linux.TpacketAuxdata{
+                    .tp_status = linux.TP_STATUS_USER,
+                    .tp_len = @intCast(anc.pkt_len),
+                    .tp_snaplen = @intCast(anc.snap_len),
+                    .tp_mac = 0,
+                    .tp_net = if (anc.snap_len >= 14) 14 else 0,
+                };
+                cw.append(socket.SOL_PACKET, @intCast(linux.PACKET_AUXDATA), std.mem.asBytes(&aux));
+            }
+            if (anc.phy_meta.magic == phy.PHY_META_MAGIC) {
+                cw.append(socket.SOL_PACKET, linux.SCM_TINUX_PHY_META, std.mem.asBytes(&anc.phy_meta));
+            }
+        } else if (sock.ip_pktinfo and sock.domain == socket.AF_INET) {
+            const info = linux.InPktInfo{
+                .ipi_ifindex = @intCast(anc.ifindex),
+                .ipi_spec_dst = std.mem.readInt(u32, &anc.src_ip, .little),
+                .ipi_addr = std.mem.readInt(u32, &anc.src_ip, .little),
+            };
+            cw.append(socket.SOL_IP, @intCast(linux.IP_PKTINFO), std.mem.asBytes(&info));
+        }
+    }
+
+    const out_ctrl_len: usize = cw.pos;
+    const out_flags: i32 = if (cw.trunc) linux.MSG_CTRUNC else 0;
+    uaccess.writeStruct(usize, msg_ptr + @offsetOf(linux.LinuxMsghdr, "msg_controllen"), &out_ctrl_len) catch {};
+    uaccess.writeStruct(i32, msg_ptr + @offsetOf(linux.LinuxMsghdr, "msg_flags"), &out_flags) catch {};
     return .{ .ret = @intCast(total) };
 }
 
@@ -823,6 +1271,36 @@ noinline fn handleGetSockOrPeerName(is_peer: bool, fd: usize, addr_ptr: usize, a
         uaccess.writeStruct(linux.SockAddrUn, addr_ptr, &sun) catch return errno_mod.toReturn(.EFAULT);
         uaccess.writeStruct(u32, addr_len_ptr, &out_len) catch return errno_mod.toReturn(.EFAULT);
         return 0;
+    } else if (dom == socket.AF_NETLINK and !is_peer) {
+        if (!uaccess.validateUserWrite(addr_ptr, @sizeOf(linux.SockAddrNl)) or !uaccess.validateUserWrite(addr_len_ptr, 4)) {
+            return errno_mod.toReturn(.EFAULT);
+        }
+        const nl_idx = socket.sockets[s_idx].netlink_idx orelse return errno_mod.toReturn(.EBADF);
+        const sa = netlink.getAddr(nl_idx);
+        const out_len: u32 = @sizeOf(linux.SockAddrNl);
+        uaccess.writeStruct(linux.SockAddrNl, addr_ptr, &sa) catch return errno_mod.toReturn(.EFAULT);
+        uaccess.writeStruct(u32, addr_len_ptr, &out_len) catch return errno_mod.toReturn(.EFAULT);
+        return 0;
+    } else if (dom == socket.AF_PACKET and !is_peer) {
+        if (!uaccess.validateUserWrite(addr_ptr, @sizeOf(linux.SockAddrLl)) or !uaccess.validateUserWrite(addr_len_ptr, 4)) {
+            return errno_mod.toReturn(.EFAULT);
+        }
+        const pkt_idx = socket.sockets[s_idx].packet_idx orelse return errno_mod.toReturn(.EBADF);
+        const sll = af_packet.getAddr(pkt_idx);
+        const out_len: u32 = @sizeOf(linux.SockAddrLl);
+        uaccess.writeStruct(linux.SockAddrLl, addr_ptr, &sll) catch return errno_mod.toReturn(.EFAULT);
+        uaccess.writeStruct(u32, addr_len_ptr, &out_len) catch return errno_mod.toReturn(.EFAULT);
+        return 0;
+    } else if (dom == socket.AF_XDP and !is_peer) {
+        if (!uaccess.validateUserWrite(addr_ptr, @sizeOf(linux.SockaddrXdp)) or !uaccess.validateUserWrite(addr_len_ptr, 4)) {
+            return errno_mod.toReturn(.EFAULT);
+        }
+        const x_idx = socket.sockets[s_idx].xdp_idx orelse return errno_mod.toReturn(.EBADF);
+        const sxdp = af_xdp.getAddr(x_idx);
+        const out_len: u32 = @sizeOf(linux.SockaddrXdp);
+        uaccess.writeStruct(linux.SockaddrXdp, addr_ptr, &sxdp) catch return errno_mod.toReturn(.EFAULT);
+        uaccess.writeStruct(u32, addr_len_ptr, &out_len) catch return errno_mod.toReturn(.EFAULT);
+        return 0;
     }
     return errno_mod.toReturn(.EINVAL);
 }
@@ -893,22 +1371,94 @@ noinline fn handleSockopt(num: u64, frame: *SyscallFrame) isize {
     var s = &socket.sockets[s_idx];
 
     if (num == linux.SYS_SETSOCKOPT) {
-        if (optlen_or_ptr < 4 or optval == 0) return errno_mod.toReturn(.EINVAL);
-        const val = uaccess.readStruct(i32, optval) catch return errno_mod.toReturn(.EFAULT);
+        const optlen: usize = optlen_or_ptr;
+        if (optlen > 4096) return errno_mod.toReturn(.EINVAL);
+        var opt_buf: [256]u8 = @splat(0);
+        const copy_len = @min(optlen, opt_buf.len);
+        if (copy_len > 0) {
+            if (optval == 0) return errno_mod.toReturn(.EFAULT);
+            uaccess.copyFromUser(opt_buf[0..copy_len], optval) catch return errno_mod.toReturn(.EFAULT);
+        }
+        const opt_slice = opt_buf[0..copy_len];
+
         if (level == socket.SOL_SOCKET) {
             switch (optname) {
-                socket.SO_REUSEADDR => {
-                    s.so_reuseaddr = (val != 0);
+                socket.SO_BINDTODEVICE => {
+                    var n: usize = 0;
+                    while (n < opt_slice.len and opt_slice[n] != 0) : (n += 1) {}
+                    if (n == 0) {
+                        s.bound_ifindex = 0;
+                        return 0;
+                    }
+                    netdev.ensureInit();
+                    const d_idx = netdev.lookupByName(opt_slice[0..n]) orelse return errno_mod.toReturn(.ENODEV);
+                    s.bound_ifindex = netdev.getConst(d_idx).?.ifindex;
                     return 0;
                 },
-                socket.SO_KEEPALIVE => {
-                    s.so_keepalive = (val != 0);
+                socket.SO_TXTIME => {
+                    if (opt_slice.len >= @sizeOf(linux.SockTxtime)) {
+                        const tx = @as(*align(1) const linux.SockTxtime, @ptrCast(opt_slice.ptr)).*;
+                        s.so_txtime = true;
+                        s.txtime_clockid = tx.clockid;
+                        s.txtime_flags = tx.flags;
+                        return 0;
+                    }
+                    if (opt_slice.len >= 4) {
+                        const v = std.mem.readInt(i32, opt_slice[0..4], .little);
+                        s.so_txtime = (v != 0);
+                        return 0;
+                    }
+                    return errno_mod.toReturn(.EINVAL);
+                },
+                socket.SO_RCVTIMEO, socket.SO_SNDTIMEO => {
+                    if (opt_slice.len < @sizeOf(linux.LinuxTimeval)) return errno_mod.toReturn(.EINVAL);
+                    const tv = @as(*align(1) const linux.LinuxTimeval, @ptrCast(opt_slice.ptr)).*;
+                    if (tv.tv_sec < 0 or tv.tv_usec < 0 or tv.tv_usec >= 1_000_000) return errno_mod.toReturn(.EINVAL);
+                    const ns: u64 = @as(u64, @intCast(tv.tv_sec)) * clock.NS_PER_SEC + @as(u64, @intCast(tv.tv_usec)) * 1000;
+                    if (optname == socket.SO_RCVTIMEO) s.rcvtimeo_ns = ns else s.sndtimeo_ns = ns;
                     return 0;
                 },
-                socket.SO_SNDBUF, socket.SO_RCVBUF => return 0,
+                else => {
+                    if (opt_slice.len < 4) return errno_mod.toReturn(.EINVAL);
+                    const val = std.mem.readInt(i32, opt_slice[0..4], .little);
+                    switch (optname) {
+                        socket.SO_REUSEADDR => s.so_reuseaddr = (val != 0),
+                        socket.SO_REUSEPORT => s.so_reuseport = (val != 0),
+                        socket.SO_KEEPALIVE => s.so_keepalive = (val != 0),
+                        socket.SO_TIMESTAMPING => s.so_timestamping = @bitCast(val),
+                        socket.SO_NOFCS => {
+                            s.so_nofcs = (val != 0);
+                            if (s.packet_idx) |pkt_idx| {
+                                var m: u32 = 0;
+                                _ = af_packet.getSockopt(pkt_idx, linux.PACKET_TINUX_PHY_MODE, std.mem.asBytes(&m)) catch {};
+                                if (s.so_nofcs) m |= phy.PHY_MODE_TX_RAW_FCS else m &= ~phy.PHY_MODE_TX_RAW_FCS;
+                                af_packet.setSockopt(pkt_idx, linux.PACKET_TINUX_PHY_MODE, std.mem.asBytes(&m), s.so_nofcs) catch {};
+                            }
+                        },
+                        socket.SO_SNDBUF, socket.SO_RCVBUF => {},
+                        else => return errno_mod.toReturn(.ENOPROTOOPT),
+                    }
+                    return 0;
+                },
+            }
+        } else if (level == socket.SOL_IP) {
+            if (opt_slice.len < 4) return errno_mod.toReturn(.EINVAL);
+            const val = std.mem.readInt(i32, opt_slice[0..4], .little);
+            switch (optname) {
+                socket.IP_TTL => {
+                    if (val < 1 or val > 255) return errno_mod.toReturn(.EINVAL);
+                    s.ip_ttl = @intCast(val);
+                    return 0;
+                },
+                socket.IP_PKTINFO => {
+                    s.ip_pktinfo = (val != 0);
+                    return 0;
+                },
                 else => return errno_mod.toReturn(.ENOPROTOOPT),
             }
         } else if (level == socket.IPPROTO_TCP) {
+            if (opt_slice.len < 4) return errno_mod.toReturn(.EINVAL);
+            const val = std.mem.readInt(i32, opt_slice[0..4], .little);
             switch (optname) {
                 socket.TCP_NODELAY => {
                     s.tcp_nodelay = (val != 0);
@@ -923,6 +1473,14 @@ noinline fn handleSockopt(num: u64, frame: *SyscallFrame) isize {
                 },
                 else => return errno_mod.toReturn(.ENOPROTOOPT),
             }
+        } else if (level == socket.SOL_PACKET) {
+            const pkt_idx = s.packet_idx orelse return errno_mod.toReturn(.ENOPROTOOPT);
+            af_packet.setSockopt(pkt_idx, optname, opt_slice, s.so_nofcs) catch |err| return errno_mod.toReturn(err);
+            return 0;
+        } else if (level == socket.SOL_XDP) {
+            const x_idx = s.xdp_idx orelse return errno_mod.toReturn(.ENOPROTOOPT);
+            af_xdp.setSockopt(x_idx, optname, opt_slice) catch |err| return errno_mod.toReturn(err);
+            return 0;
         }
         return errno_mod.toReturn(.ENOPROTOOPT);
     }
@@ -930,15 +1488,69 @@ noinline fn handleSockopt(num: u64, frame: *SyscallFrame) isize {
     // SYS_GETSOCKOPT
     if (optval == 0 or optlen_or_ptr == 0) return errno_mod.toReturn(.EFAULT);
     const caller_len = uaccess.readStruct(u32, optlen_or_ptr) catch return errno_mod.toReturn(.EFAULT);
-    if (caller_len < 4) return errno_mod.toReturn(.EINVAL);
     if (s.state == .CONNECTING) {
         _ = socket.pollMask(s_idx);
+    }
+
+    if (level == socket.SOL_PACKET) {
+        var out_buf: [64]u8 = @splat(0);
+        const cap_len = @min(@as(usize, caller_len), out_buf.len);
+        if (s.packet_idx) |pkt_idx| {
+            const written = af_packet.getSockopt(pkt_idx, optname, out_buf[0..cap_len]) catch |err| return errno_mod.toReturn(err);
+            uaccess.copyToUser(optval, out_buf[0..written]) catch return errno_mod.toReturn(.EFAULT);
+            const wl: u32 = @intCast(written);
+            uaccess.writeStruct(u32, optlen_or_ptr, &wl) catch return errno_mod.toReturn(.EFAULT);
+            return 0;
+        }
+        if (optname == linux.PACKET_TINUX_PHY_CAP and s.xdp_idx != null) {
+            if (caller_len < @sizeOf(phy.TinuxPhyCap)) return errno_mod.toReturn(.EINVAL);
+            const cap = phy.TinuxPhyCap{};
+            uaccess.writeStruct(phy.TinuxPhyCap, optval, &cap) catch return errno_mod.toReturn(.EFAULT);
+            const wl: u32 = @sizeOf(phy.TinuxPhyCap);
+            uaccess.writeStruct(u32, optlen_or_ptr, &wl) catch return errno_mod.toReturn(.EFAULT);
+            return 0;
+        }
+        return errno_mod.toReturn(.ENOPROTOOPT);
+    }
+    if (level == socket.SOL_XDP) {
+        const x_idx = s.xdp_idx orelse return errno_mod.toReturn(.ENOPROTOOPT);
+        var out_buf: [160]u8 = @splat(0);
+        const cap_len = @min(@as(usize, caller_len), out_buf.len);
+        const written = af_xdp.getSockopt(x_idx, optname, out_buf[0..cap_len]) catch |err| return errno_mod.toReturn(err);
+        uaccess.copyToUser(optval, out_buf[0..written]) catch return errno_mod.toReturn(.EFAULT);
+        const wl: u32 = @intCast(written);
+        uaccess.writeStruct(u32, optlen_or_ptr, &wl) catch return errno_mod.toReturn(.EFAULT);
+        return 0;
+    }
+
+    if (caller_len < 4) return errno_mod.toReturn(.EINVAL);
+    if (level == socket.SOL_SOCKET and optname == socket.SO_TXTIME) {
+        if (caller_len >= @sizeOf(linux.SockTxtime)) {
+            const tx = linux.SockTxtime{ .clockid = s.txtime_clockid, .flags = s.txtime_flags };
+            uaccess.writeStruct(linux.SockTxtime, optval, &tx) catch return errno_mod.toReturn(.EFAULT);
+            const wl: u32 = @sizeOf(linux.SockTxtime);
+            uaccess.writeStruct(u32, optlen_or_ptr, &wl) catch return errno_mod.toReturn(.EFAULT);
+            return 0;
+        }
+    }
+    if (level == socket.SOL_SOCKET and (optname == socket.SO_RCVTIMEO or optname == socket.SO_SNDTIMEO)) {
+        if (caller_len < @sizeOf(linux.LinuxTimeval)) return errno_mod.toReturn(.EINVAL);
+        const ns = if (optname == socket.SO_RCVTIMEO) s.rcvtimeo_ns else s.sndtimeo_ns;
+        const tv = linux.LinuxTimeval{
+            .tv_sec = @intCast(ns / clock.NS_PER_SEC),
+            .tv_usec = @intCast((ns % clock.NS_PER_SEC) / 1000),
+        };
+        uaccess.writeStruct(linux.LinuxTimeval, optval, &tv) catch return errno_mod.toReturn(.EFAULT);
+        const wl: u32 = @sizeOf(linux.LinuxTimeval);
+        uaccess.writeStruct(u32, optlen_or_ptr, &wl) catch return errno_mod.toReturn(.EFAULT);
+        return 0;
     }
 
     var out_val: i32 = 0;
     if (level == socket.SOL_SOCKET) {
         out_val = switch (optname) {
             socket.SO_REUSEADDR => @intFromBool(s.so_reuseaddr),
+            socket.SO_REUSEPORT => @intFromBool(s.so_reuseport),
             socket.SO_TYPE => @intCast(s.sock_type),
             socket.SO_ERROR => blk: {
                 const e = s.so_error;
@@ -949,6 +1561,15 @@ noinline fn handleSockopt(num: u64, frame: *SyscallFrame) isize {
             socket.SO_RCVBUF => @intCast(tcp.TCP_RX_BUF_SIZE),
             socket.SO_KEEPALIVE => @intFromBool(s.so_keepalive),
             socket.SO_ACCEPTCONN => @intFromBool(s.state == .LISTENING),
+            socket.SO_TIMESTAMPING => @bitCast(s.so_timestamping),
+            socket.SO_NOFCS => @intFromBool(s.so_nofcs),
+            socket.SO_TXTIME => @intFromBool(s.so_txtime),
+            else => return errno_mod.toReturn(.ENOPROTOOPT),
+        };
+    } else if (level == socket.SOL_IP) {
+        out_val = switch (optname) {
+            socket.IP_TTL => @intCast(s.ip_ttl),
+            socket.IP_PKTINFO => @intFromBool(s.ip_pktinfo),
             else => return errno_mod.toReturn(.ENOPROTOOPT),
         };
     } else if (level == socket.IPPROTO_TCP) {

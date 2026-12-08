@@ -87,7 +87,7 @@ pub fn sendSignalToTask(t: *task.Task, sig: usize) void {
 
     // Wake tasks waiting on signalfd/poll/epoll even if the signal is masked in t.sig_mask
     if (st == .WAITING_SIGNALFD or st == .WAITING_POLL or st == .WAITING_EPOLL) {
-        for (&t.fd_table) |*e| {
+        for (t.fd_table) |*e| {
             if (e.kind == .SIGNALFD and signalfd.matchesBit(e.node_idx, sig_bit)) {
                 should_wake = true;
                 break;

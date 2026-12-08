@@ -117,6 +117,9 @@ fn installSeccompStrict(cur_task: *task.Task) isize {
     return 0;
 }
 
+const PR_SET_NAME: usize = 15;
+const PR_GET_NAME: usize = 16;
+
 noinline fn handlePrctl(frame: *SyscallFrame) isize {
     const cur_task = task.currentTask();
     const option = frame.rdi;
@@ -126,6 +129,32 @@ noinline fn handlePrctl(frame: *SyscallFrame) isize {
     const arg5 = frame.r8;
 
     return switch (option) {
+        PR_SET_NAME => blk: {
+            if (arg2 == 0) break :blk errno_mod.toReturn(.EFAULT);
+            var kbuf: [64]u8 = @splat(0);
+            const name_slice = uaccess.copyCString(arg2, &kbuf) catch |err| switch (err) {
+                error.ENAMETOOLONG => inner: {
+                    uaccess.copyFromUser(kbuf[0..15], arg2) catch |e2| {
+                        break :blk errno_mod.toReturn(e2);
+                    };
+                    break :inner kbuf[0..15];
+                },
+                else => break :blk errno_mod.toReturn(err),
+            };
+            cur_task.setThreadName(name_slice);
+            break :blk 0;
+        },
+        PR_GET_NAME => blk: {
+            if (arg2 == 0) break :blk errno_mod.toReturn(.EFAULT);
+            var out_buf: [16]u8 = @splat(0);
+            const cur_name = cur_task.comm();
+            const n = @min(cur_name.len, 15);
+            @memcpy(out_buf[0..n], cur_name[0..n]);
+            uaccess.copyToUser(arg2, &out_buf) catch |err| {
+                break :blk errno_mod.toReturn(err);
+            };
+            break :blk 0;
+        },
         linux.PR_SET_NO_NEW_PRIVS => blk: {
             if (arg2 != 1 or arg3 != 0 or arg4 != 0 or arg5 != 0) {
                 break :blk errno_mod.toReturn(.EINVAL);

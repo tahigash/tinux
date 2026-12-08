@@ -152,6 +152,31 @@ pub const LoadError = error{
     InterpreterNotFound,
 };
 
+pub const ElfSource = struct {
+    ctx: *anyopaque,
+    len: usize,
+    read_at: *const fn (ctx: *anyopaque, offset: usize, dst: []u8) bool,
+};
+
+const SliceSourceCtx = struct {
+    bytes: []const u8,
+};
+
+fn readSliceAt(ctx_ptr: *anyopaque, offset: usize, dst: []u8) bool {
+    const ctx: *const SliceSourceCtx = @ptrCast(@alignCast(ctx_ptr));
+    if (offset > ctx.bytes.len or dst.len > ctx.bytes.len - offset) return false;
+    @memcpy(dst, ctx.bytes[offset .. offset + dst.len]);
+    return true;
+}
+
+fn makeSliceSource(ctx: *SliceSourceCtx) ElfSource {
+    return .{
+        .ctx = ctx,
+        .len = ctx.bytes.len,
+        .read_at = readSliceAt,
+    };
+}
+
 pub fn extractInterpPath(elf_bytes: []const u8) ?[]const u8 {
     if (elf_bytes.len < @sizeOf(Elf64_Ehdr)) return null;
     const ehdr = @as(*align(1) const Elf64_Ehdr, @ptrCast(elf_bytes.ptr));
@@ -167,6 +192,26 @@ pub fn extractInterpPath(elf_bytes: []const u8) ?[]const u8 {
             const p_filesz: usize = @intCast(phdr.p_filesz);
             if (p_off + p_filesz <= elf_bytes.len) {
                 return std.mem.sliceTo(elf_bytes[p_off .. p_off + p_filesz], 0);
+            }
+        }
+    }
+    return null;
+}
+
+fn extractInterpPathFromSource(src: ElfSource, ehdr: *const Elf64_Ehdr, out_buf: []u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < ehdr.e_phnum) : (i += 1) {
+        const off = @as(usize, @intCast(ehdr.e_phoff)) + i * @as(usize, ehdr.e_phentsize);
+        if (off > src.len or @sizeOf(Elf64_Phdr) > src.len - off) break;
+        var phdr: Elf64_Phdr = undefined;
+        if (!src.read_at(src.ctx, off, std.mem.asBytes(&phdr))) break;
+        if (phdr.p_type == PT_INTERP and phdr.p_filesz > 0) {
+            const p_off: usize = @intCast(phdr.p_offset);
+            const p_filesz: usize = @intCast(phdr.p_filesz);
+            if (p_filesz <= out_buf.len and p_off <= src.len and p_filesz <= src.len - p_off) {
+                if (src.read_at(src.ctx, p_off, out_buf[0..p_filesz])) {
+                    return std.mem.sliceTo(out_buf[0..p_filesz], 0);
+                }
             }
         }
     }
@@ -198,7 +243,8 @@ pub fn loadStaticElf(
     pml4_phys: usize,
     elf_bytes: []const u8,
 ) LoadError!LoadedImage {
-    return loadStaticElfInternal(vma.findByPml4(pml4_phys), pml4_phys, elf_bytes, null, null);
+    var ctx = SliceSourceCtx{ .bytes = elf_bytes };
+    return loadStaticElfFromSourceInternal(vma.findByPml4(pml4_phys), pml4_phys, makeSliceSource(&ctx), null, null);
 }
 
 /// Extended loader for multi-argument invocations (forward compatible with dispatch.zig SYS_EXECVE and main.zig)
@@ -208,7 +254,8 @@ pub fn loadStaticElfWithArgs(
     argv: []const []const u8,
     envp: []const []const u8,
 ) LoadError!LoadedImage {
-    return loadStaticElfInternal(vma.findByPml4(pml4_phys), pml4_phys, elf_bytes, argv, envp);
+    var ctx = SliceSourceCtx{ .bytes = elf_bytes };
+    return loadStaticElfFromSourceInternal(vma.findByPml4(pml4_phys), pml4_phys, makeSliceSource(&ctx), argv, envp);
 }
 
 pub fn loadStaticElfWithArgsIntoAs(
@@ -217,7 +264,17 @@ pub fn loadStaticElfWithArgsIntoAs(
     argv: []const []const u8,
     envp: []const []const u8,
 ) LoadError!LoadedImage {
-    return loadStaticElfInternal(space, space.pml4_phys, elf_bytes, argv, envp);
+    var ctx = SliceSourceCtx{ .bytes = elf_bytes };
+    return loadStaticElfFromSourceInternal(space, space.pml4_phys, makeSliceSource(&ctx), argv, envp);
+}
+
+pub fn loadStaticElfFromSourceIntoAs(
+    space: *vma.AddressSpace,
+    src: ElfSource,
+    argv: []const []const u8,
+    envp: []const []const u8,
+) LoadError!LoadedImage {
+    return loadStaticElfFromSourceInternal(space, space.pml4_phys, src, argv, envp);
 }
 
 pub fn mapElfSegments(
@@ -225,7 +282,8 @@ pub fn mapElfSegments(
     elf_bytes: []const u8,
     pie_load_bias: usize,
 ) LoadError!SegmentMapResult {
-    return mapElfSegmentsInternal(vma.findByPml4(pml4_phys), pml4_phys, elf_bytes, pie_load_bias);
+    var ctx = SliceSourceCtx{ .bytes = elf_bytes };
+    return mapElfSegmentsFromSourceInternal(vma.findByPml4(pml4_phys), pml4_phys, makeSliceSource(&ctx), pie_load_bias);
 }
 
 fn applySegmentFinalProt(space_opt: ?*vma.AddressSpace, pml4_phys: usize, page_start: usize, page_end: usize) void {
@@ -238,14 +296,15 @@ fn applySegmentFinalProt(space_opt: ?*vma.AddressSpace, pml4_phys: usize, page_s
     }
 }
 
-fn mapElfSegmentsInternal(
+fn mapElfSegmentsFromSourceInternal(
     space_opt: ?*vma.AddressSpace,
     pml4_phys: usize,
-    elf_bytes: []const u8,
+    src: ElfSource,
     pie_load_bias: usize,
 ) LoadError!SegmentMapResult {
-    if (elf_bytes.len < @sizeOf(Elf64_Ehdr)) return error.InvalidElfMagic;
-    const ehdr = @as(*align(1) const Elf64_Ehdr, @ptrCast(elf_bytes.ptr));
+    if (src.len < @sizeOf(Elf64_Ehdr)) return error.InvalidElfMagic;
+    var ehdr: Elf64_Ehdr = undefined;
+    if (!src.read_at(src.ctx, 0, std.mem.asBytes(&ehdr))) return error.InvalidElfMagic;
     if (!std.mem.eql(u8, ehdr.e_ident[0..4], "\x7FELF")) return error.InvalidElfMagic;
     if (ehdr.e_ident[4] != 2 or ehdr.e_ident[5] != 1 or (ehdr.e_type != ET_EXEC and ehdr.e_type != ET_DYN) or ehdr.e_machine != EM_X86_64) {
         return error.UnsupportedArchitecture;
@@ -258,12 +317,14 @@ fn mapElfSegmentsInternal(
 
     var max_vaddr: usize = 0;
     var phdr_vaddr: usize = 0;
+    var chunk_buf: [4096]u8 = undefined;
 
     var i: usize = 0;
     while (i < ehdr.e_phnum) : (i += 1) {
         const off = @as(usize, @intCast(ehdr.e_phoff)) + i * @as(usize, ehdr.e_phentsize);
-        if (off + @sizeOf(Elf64_Phdr) > elf_bytes.len) return error.InvalidSegment;
-        const phdr = @as(*align(1) const Elf64_Phdr, @ptrCast(elf_bytes.ptr + off));
+        if (off > src.len or @sizeOf(Elf64_Phdr) > src.len - off) return error.InvalidSegment;
+        var phdr: Elf64_Phdr = undefined;
+        if (!src.read_at(src.ctx, off, std.mem.asBytes(&phdr))) return error.InvalidSegment;
 
         if (phdr.p_type == PT_PHDR) {
             phdr_vaddr = bias + @as(usize, @intCast(phdr.p_vaddr));
@@ -309,9 +370,17 @@ fn mapElfSegmentsInternal(
 
             if (seg_filesz > 0) {
                 const p_off = @as(usize, @intCast(phdr.p_offset));
-                if (p_off > elf_bytes.len or seg_filesz > elf_bytes.len - p_off) return error.InvalidSegment;
-                if (!writeToUserVaddr(pml4_phys, seg_start, elf_bytes[p_off .. p_off + seg_filesz])) {
-                    return error.OutOfMemory;
+                if (p_off > src.len or seg_filesz > src.len - p_off) return error.InvalidSegment;
+                var copied: usize = 0;
+                while (copied < seg_filesz) {
+                    const want = @min(seg_filesz - copied, chunk_buf.len);
+                    if (!src.read_at(src.ctx, p_off + copied, chunk_buf[0..want])) {
+                        return error.InvalidSegment;
+                    }
+                    if (!writeToUserVaddr(pml4_phys, seg_start + copied, chunk_buf[0..want])) {
+                        return error.OutOfMemory;
+                    }
+                    copied += want;
                 }
             }
 
@@ -354,15 +423,16 @@ fn mapElfSegmentsInternal(
     };
 }
 
-fn loadStaticElfInternal(
+fn loadStaticElfFromSourceInternal(
     space_opt: ?*vma.AddressSpace,
     pml4_phys: usize,
-    elf_bytes: []const u8,
+    src: ElfSource,
     custom_argv: ?[]const []const u8,
     custom_envp: ?[]const []const u8,
 ) LoadError!LoadedImage {
-    var main_res = try mapElfSegmentsInternal(space_opt, pml4_phys, elf_bytes, MAIN_PIE_LOAD_BIAS);
-    const ehdr = @as(*align(1) const Elf64_Ehdr, @ptrCast(elf_bytes.ptr));
+    var main_res = try mapElfSegmentsFromSourceInternal(space_opt, pml4_phys, src, MAIN_PIE_LOAD_BIAS);
+    var ehdr: Elf64_Ehdr = undefined;
+    if (!src.read_at(src.ctx, 0, std.mem.asBytes(&ehdr))) return error.InvalidElfMagic;
 
     // Fallback if program headers were not mapped in any PT_LOAD segment
     if (main_res.phdr_vaddr == 0) {
@@ -375,10 +445,13 @@ fn loadStaticElfInternal(
                 return error.OutOfMemory;
             }
         }
-        const total_ph_size = @as(usize, ehdr.e_phnum) * @as(usize, ehdr.e_phentsize);
+        const total_ph_size = @min(@as(usize, ehdr.e_phnum) * @as(usize, ehdr.e_phentsize), vmm.PAGE_SIZE);
         const p_off = @as(usize, @intCast(ehdr.e_phoff));
-        if (p_off + total_ph_size <= elf_bytes.len) {
-            _ = writeToUserVaddr(pml4_phys, main_res.phdr_vaddr, elf_bytes[p_off .. p_off + total_ph_size]);
+        if (p_off <= src.len and total_ph_size <= src.len - p_off) {
+            var ph_buf: [4096]u8 = undefined;
+            if (src.read_at(src.ctx, p_off, ph_buf[0..total_ph_size])) {
+                _ = writeToUserVaddr(pml4_phys, main_res.phdr_vaddr, ph_buf[0..total_ph_size]);
+            }
         }
         _ = vmm.updatePageProt(pml4_phys, page, vmm.protToUserPteFlags(@truncate(linux.PROT_READ), false));
         if (space_opt) |sp| {
@@ -396,12 +469,14 @@ fn loadStaticElfInternal(
     var start_rip: usize = main_res.entry_rip;
 
     // Check for PT_INTERP
-    if (extractInterpPath(elf_bytes)) |interp_path| {
+    var interp_buf: [256]u8 = undefined;
+    if (extractInterpPathFromSource(src, &ehdr, &interp_buf)) |interp_path| {
         const vfs = @import("../fs/vfs.zig");
         const interp_idx = vfs.lookupFollowSymlinks(interp_path, true) catch return error.InterpreterNotFound;
         const interp_node = vfs.getNode(interp_idx);
         const interp_slice = interp_node.slice();
-        const interp_res = try mapElfSegmentsInternal(space_opt, pml4_phys, interp_slice, INTERP_LOAD_BIAS);
+        var interp_ctx = SliceSourceCtx{ .bytes = interp_slice };
+        const interp_res = try mapElfSegmentsFromSourceInternal(space_opt, pml4_phys, makeSliceSource(&interp_ctx), INTERP_LOAD_BIAS);
         at_base = INTERP_LOAD_BIAS;
         start_rip = interp_res.entry_rip;
     }

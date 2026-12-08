@@ -99,7 +99,10 @@ pub fn shootdownRange(target_pml4: usize, start_vaddr: usize, end_vaddr: usize) 
     hal.smp.sendTlbShootdownIpiAllOthers();
 
     var spins: usize = 0;
-    while (pending_mask.load(.acquire) != 0 and spins < 50_000_000) : (spins += 1) {
+    while (pending_mask.load(.acquire) != 0 and spins < 2_000_000) : (spins += 1) {
+        if ((spins & 0xFFFF) == 0xFFFF) {
+            hal.smp.sendTlbShootdownIpiAllOthers();
+        }
         servicePendingForCurrentCpu();
         std.atomic.spinLoopHint();
     }

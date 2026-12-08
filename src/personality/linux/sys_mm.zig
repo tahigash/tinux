@@ -9,10 +9,14 @@ const tlb = @import("../../mm/tlb.zig");
 const uaccess = @import("../../mm/uaccess.zig");
 const vfs = @import("../../fs/vfs.zig");
 const uring = @import("../../io/uring.zig");
+const socket = @import("../../net/socket.zig");
+const af_packet = @import("../../net/af_packet.zig");
+const af_xdp = @import("../../net/af_xdp.zig");
+const bpf_xdp = @import("../../net/bpf_xdp.zig");
 const task = @import("../../proc/task.zig");
 const SyscallFrame = @import("../../arch/hal.zig").syscall.SyscallFrame;
 
-pub const MAX_BRK_GROWTH: usize = 16 * 1024 * 1024; // 16 MiB max heap growth
+pub const MAX_BRK_GROWTH: usize = 128 * 1024 * 1024; // 128 MiB max heap growth
 
 pub var current_brk: usize = 0;
 pub var initial_brk: usize = 0;
@@ -237,6 +241,8 @@ noinline fn handleMmap(frame: *SyscallFrame) isize {
     var file_node_idx: usize = 0;
     var is_uring = false;
     var uring_phys: usize = 0;
+    var sock_ring_kind: enum { none, packet, xdp } = .none;
+    var sock_ring_idx: usize = 0;
     if (!is_anon) {
         if (fd >= vfs.MAX_OPEN_FILES) return errno_mod.toReturn(.EBADF);
         const f_entry = &cur_task.fd_table[fd];
@@ -249,7 +255,35 @@ noinline fn handleMmap(frame: *SyscallFrame) isize {
             };
             is_uring = true;
             file_node_idx = f_entry.node_idx;
+        } else if (f_entry.kind == .SOCKET) {
+            if (!is_shared) return errno_mod.toReturn(.EINVAL);
+            const s_idx = if (f_entry.sock_idx != 0) f_entry.sock_idx else f_entry.node_idx;
+            if (s_idx >= socket.MAX_SOCKETS or !socket.sockets[s_idx].in_use) {
+                return errno_mod.toReturn(.EBADF);
+            }
+            if (socket.sockets[s_idx].packet_idx) |pkt_idx| {
+                const total = af_packet.getMmapTotalBytes(pkt_idx) catch |e| return errno_mod.toReturn(e);
+                const end_off = std.math.add(usize, offset, aligned_len) catch return errno_mod.toReturn(.EINVAL);
+                if (end_off > total) return errno_mod.toReturn(.EINVAL);
+                _ = af_packet.getMmapPhysPage(pkt_idx, offset) catch |e| return errno_mod.toReturn(e);
+                sock_ring_kind = .packet;
+                sock_ring_idx = pkt_idx;
+                file_node_idx = s_idx;
+            } else if (socket.sockets[s_idx].xdp_idx) |xsk_idx| {
+                var off_chk: usize = 0;
+                while (off_chk < aligned_len) : (off_chk += vmm.PAGE_SIZE) {
+                    _ = af_xdp.getMmapPhysPage(xsk_idx, offset + off_chk) catch |e| return errno_mod.toReturn(e);
+                }
+                sock_ring_kind = .xdp;
+                sock_ring_idx = xsk_idx;
+                file_node_idx = s_idx;
+            } else {
+                return errno_mod.toReturn(.ENODEV);
+            }
         } else if (f_entry.kind == .VFS_FILE) {
+            if (bpf_xdp.isBpfFdEntry(f_entry)) {
+                return errno_mod.toReturn(.ENODEV);
+            }
             file_node_idx = f_entry.node_idx;
         } else {
             return errno_mod.toReturn(.EBADF);
@@ -321,6 +355,29 @@ noinline fn handleMmap(frame: *SyscallFrame) isize {
 
     if (is_fixed) {
         _ = unmapRangeBatched(cur_task.as_idx, space_pml4, base_vaddr, top, false) catch {};
+    }
+
+    if (sock_ring_kind != .none) {
+        {
+            const guard = vma.acquireLock();
+            defer guard.release();
+            const pte_flags = vmm.protToUserPteFlags(@truncate(prot), false);
+            var page_off: usize = 0;
+            while (page_off < aligned_len) : (page_off += vmm.PAGE_SIZE) {
+                const phys = switch (sock_ring_kind) {
+                    .packet => af_packet.getMmapPhysPage(sock_ring_idx, offset + page_off) catch return errno_mod.toReturn(.EINVAL),
+                    .xdp => af_xdp.getMmapPhysPage(sock_ring_idx, offset + page_off) catch return errno_mod.toReturn(.EINVAL),
+                    .none => unreachable,
+                };
+                pmm.incRef(phys);
+                if (!vmm.mapPage(space_pml4, base_vaddr + page_off, phys, pte_flags)) {
+                    pmm.decRef(phys);
+                    return errno_mod.toReturn(.ENOMEM);
+                }
+            }
+        }
+        tlb.shootdownRange(space_pml4, base_vaddr, top);
+        return @intCast(base_vaddr);
     }
 
     if (is_uring) {

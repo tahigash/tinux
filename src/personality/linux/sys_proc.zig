@@ -14,6 +14,9 @@ const vma = @import("../../mm/vma.zig");
 const serial = @import("../../drivers/serial.zig");
 const timer = @import("../../drivers/timer.zig");
 const vfs = @import("../../fs/vfs.zig");
+const ops = @import("../../fs/ops.zig");
+const ext2 = @import("../../fs/ext2.zig");
+const virtiofs = @import("../../fs/virtiofs.zig");
 const elf = @import("../../proc/elf.zig");
 const task = @import("../../proc/task.zig");
 const sched = @import("../../proc/sched.zig");
@@ -147,6 +150,123 @@ noinline fn handleExitGroup(status: usize) linux.SyscallOutcome {
     task.exitCurrentTask(@intCast(status));
 }
 
+const ExecFileHandle = union(enum) {
+    rootfs: []const u8,
+    ext2_file: struct { entry: vfs.FdEntry, size: usize },
+    virtiofs_file: struct { entry: vfs.FdEntry, size: usize },
+
+    fn close(self: *ExecFileHandle) void {
+        switch (self.*) {
+            .rootfs => {},
+            .ext2_file => |*ef| {
+                _ = ext2.EXT2_FILE_OPS.close(&ef.entry);
+            },
+            .virtiofs_file => |*vf| {
+                _ = virtiofs.VIRTIOFS_FILE_OPS.close(&vf.entry);
+            },
+        }
+    }
+
+    fn readAt(self: *ExecFileHandle, offset: usize, dst: []u8) bool {
+        switch (self.*) {
+            .rootfs => |bytes| {
+                if (offset > bytes.len or dst.len > bytes.len - offset) return false;
+                @memcpy(dst, bytes[offset .. offset + dst.len]);
+                return true;
+            },
+            .ext2_file => |*ef| {
+                return readFileOpsExact(&ext2.EXT2_FILE_OPS, &ef.entry, offset, dst);
+            },
+            .virtiofs_file => |*vf| {
+                return readFileOpsExact(&virtiofs.VIRTIOFS_FILE_OPS, &vf.entry, offset, dst);
+            },
+        }
+    }
+
+    fn len(self: *const ExecFileHandle) usize {
+        return switch (self.*) {
+            .rootfs => |bytes| bytes.len,
+            .ext2_file => |ef| ef.size,
+            .virtiofs_file => |vf| vf.size,
+        };
+    }
+
+    fn readPrefix(self: *ExecFileHandle, dst: []u8) usize {
+        const n = @min(dst.len, self.len());
+        if (n == 0) return 0;
+        if (!self.readAt(0, dst[0..n])) return 0;
+        return n;
+    }
+};
+
+fn readFileOpsExact(fops: *const ops.FileOps, entry: *const vfs.FdEntry, offset: usize, dst: []u8) bool {
+    var done: usize = 0;
+    while (done < dst.len) {
+        switch (fops.pread(entry, dst[done..], offset + done)) {
+            .bytes => |n| {
+                if (n == 0) return false;
+                done += n;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn execSourceReadAt(ctx: *anyopaque, offset: usize, dst: []u8) bool {
+    const h: *ExecFileHandle = @ptrCast(@alignCast(ctx));
+    return h.readAt(offset, dst);
+}
+
+fn openExecTarget(cur_task: *task.Task, raw_path: []const u8, resolved_out: *[vfs.MAX_PATH_LEN]u8, resolved_len_out: *usize) errno_mod.Errno!ExecFileHandle {
+    var chroot_buf: [vfs.MAX_PATH_LEN]u8 = undefined;
+    var priv_buf: [vfs.MAX_PATH_LEN]u8 = undefined;
+    const resolved = vfs.resolveTaskPath(cur_task.cwd(), raw_path, resolved_out);
+    resolved_len_out.* = resolved.len;
+    const after_chroot = sec_ns.applyChrootPrefix(cur_task.rootPrefix(), resolved, &chroot_buf);
+    const effective = if (sec_ns.resolvePrivateMount(cur_task.mnt_ns_idx, after_chroot, &priv_buf)) |pm|
+        pm.path
+    else
+        after_chroot;
+
+    const ex_rel = ext2.stripMountPrefix(effective);
+    const vf_rel = virtiofs.stripMountPrefix(effective);
+    const use_virtiofs = (vf_rel != null) and (ex_rel == null or virtiofs.mountPrefix().len >= ext2.mountPrefix().len);
+
+    if (use_virtiofs) {
+        const res = try virtiofs.openFromDir(null, vf_rel.?, vfs.O_RDONLY, 0);
+        var entry = vfs.FdEntry{ .kind = .VIRTIOFS_FILE, .node_idx = res.handle_idx, .ops = &virtiofs.VIRTIOFS_FILE_OPS };
+        var st: linux.LinuxStat = .{};
+        virtiofs.VIRTIOFS_FILE_OPS.stat(&entry, &st) catch |err| {
+            _ = virtiofs.VIRTIOFS_FILE_OPS.close(&entry);
+            return err;
+        };
+        if ((st.st_mode & vfs.S_IFMT) == vfs.S_IFDIR) {
+            _ = virtiofs.VIRTIOFS_FILE_OPS.close(&entry);
+            return errno_mod.Errno.EACCES;
+        }
+        return .{ .virtiofs_file = .{ .entry = entry, .size = if (st.st_size > 0) @intCast(st.st_size) else 0 } };
+    } else if (ex_rel) |rel| {
+        const res = try ext2.openFromDir(null, rel, vfs.O_RDONLY, 0);
+        var entry = vfs.FdEntry{ .kind = .EXT2_FILE, .node_idx = res.ino, .ops = &ext2.EXT2_FILE_OPS };
+        var st: linux.LinuxStat = .{};
+        ext2.EXT2_FILE_OPS.stat(&entry, &st) catch |err| {
+            _ = ext2.EXT2_FILE_OPS.close(&entry);
+            return err;
+        };
+        if ((st.st_mode & vfs.S_IFMT) == vfs.S_IFDIR) {
+            _ = ext2.EXT2_FILE_OPS.close(&entry);
+            return errno_mod.Errno.EACCES;
+        }
+        return .{ .ext2_file = .{ .entry = entry, .size = if (st.st_size > 0) @intCast(st.st_size) else 0 } };
+    }
+
+    const n_idx = try vfs.lookupFollowSymlinks(effective, true);
+    const node = vfs.getNode(n_idx);
+    if (node.isDir()) return errno_mod.Errno.EACCES;
+    return .{ .rootfs = node.slice() };
+}
+
 noinline fn handleExecve(frame: *SyscallFrame) linux.SyscallOutcome {
     const cur_task = task.currentTask();
 
@@ -169,22 +289,23 @@ noinline fn handleExecve(frame: *SyscallFrame) linux.SyscallOutcome {
     var current_path_str = initial_path_str;
     var interp_argv_storage: [66][]const u8 = undefined;
     var current_argv: []const []const u8 = argv_slice;
-    var target_node_idx: ?usize = null;
+    var target_handle: ?ExecFileHandle = null;
     var final_resolved_path: [vfs.MAX_PATH_LEN]u8 = undefined;
     var final_path_len: usize = 0;
 
     var depth: usize = 0;
     while (depth < 4) : (depth += 1) {
         var path_buf: [vfs.MAX_PATH_LEN]u8 = undefined;
-        var chroot_buf: [vfs.MAX_PATH_LEN]u8 = undefined;
-        const resolved = vfs.resolveTaskPath(cur_task.cwd(), current_path_str, &path_buf);
-        const effective = sec_ns.applyChrootPrefix(cur_task.rootPrefix(), resolved, &chroot_buf);
-        const n_idx = vfs.lookupFollowSymlinks(effective, true) catch |err| {
+        var res_len: usize = 0;
+        var handle = openExecTarget(cur_task, current_path_str, &path_buf, &res_len) catch |err| {
             return .{ .ret = errno_mod.toReturn(err) };
         };
 
-        const data = vfs.getNode(n_idx).slice();
+        var shebang_buf: [256]u8 = undefined;
+        const prefix_len = handle.readPrefix(&shebang_buf);
+        const data = shebang_buf[0..prefix_len];
         if (data.len >= 2 and data[0] == '#' and data[1] == '!') {
+            handle.close();
             var end_line: usize = 2;
             while (end_line < data.len and data[end_line] != '\n' and data[end_line] != '\r') : (end_line += 1) {}
             const line = std.mem.trim(u8, data[2..end_line], " \t");
@@ -223,24 +344,29 @@ noinline fn handleExecve(frame: *SyscallFrame) linux.SyscallOutcome {
             continue;
         }
 
-        target_node_idx = n_idx;
-        @memcpy(final_resolved_path[0..resolved.len], resolved);
-        final_path_len = resolved.len;
+        target_handle = handle;
+        @memcpy(final_resolved_path[0..res_len], path_buf[0..res_len]);
+        final_path_len = res_len;
         break;
     }
 
-    const exec_node_idx = target_node_idx orelse {
+    var exec_handle = target_handle orelse {
         return .{ .ret = errno_mod.toReturn(.ENOEXEC) };
     };
+    defer exec_handle.close();
 
-    const elf_data = vfs.getNode(exec_node_idx).slice();
     cur_task.setCmdline(current_argv);
     const new_as_idx = vma.createFresh() orelse {
         return .{ .ret = errno_mod.toReturn(.ENOMEM) };
     };
     const new_as = vma.get(new_as_idx).?;
 
-    const loaded = elf.loadStaticElfWithArgsIntoAs(new_as, elf_data, current_argv, envp_slice) catch {
+    const elf_src = elf.ElfSource{
+        .ctx = &exec_handle,
+        .len = exec_handle.len(),
+        .read_at = execSourceReadAt,
+    };
+    const loaded = elf.loadStaticElfFromSourceIntoAs(new_as, elf_src, current_argv, envp_slice) catch {
         vma.release(new_as_idx);
         return .{ .ret = errno_mod.toReturn(.ENOEXEC) };
     };
@@ -255,6 +381,8 @@ noinline fn handleExecve(frame: *SyscallFrame) linux.SyscallOutcome {
     cur_task.next_mmap_vaddr = task.DEFAULT_MMAP_BASE;
     cur_task.fs_base = 0;
     hal.cpu.setTlsBase(0);
+    cur_task.fpu_state = task.DEFAULT_FPU_STATE;
+    hal.cpu.restoreFpuState(&cur_task.fpu_state);
     vmm.loadCr3(new_as.pml4_phys);
     if (old_as) |idx| {
         vma.release(idx);
@@ -298,6 +426,11 @@ noinline fn handleExecve(frame: *SyscallFrame) linux.SyscallOutcome {
     cur_task.poll_deadline_active = false;
     cur_task.poll_has_deadline = false;
     cur_task.poll_has_saved_sigmask = false;
+    cur_task.sleep_active = false;
+    cur_task.sleep_deadline_ns = 0;
+    cur_task.futex_has_deadline = false;
+    cur_task.futex_deadline_ns = 0;
+    cur_task.futex_wait_frame = null;
     @memset(&cur_task.sig_sender_pid, 0);
 
     return .{ .switch_frame = signal.deliverPendingSignals(frame) };
@@ -527,6 +660,7 @@ noinline fn handlePrlimit64(pid_arg: usize, resource: usize, new_ptr: usize, old
     if (old_ptr != 0) {
         const out_rl: linux.LinuxRLimit64 = switch (resource) {
             linux.RLIMIT_NOFILE => .{ .rlim_cur = vfs.MAX_OPEN_FILES, .rlim_max = vfs.MAX_OPEN_FILES },
+            linux.RLIMIT_MEMLOCK => .{ .rlim_cur = 64 * 1024 * 1024, .rlim_max = linux.RLIM64_INFINITY },
             linux.RLIMIT_STACK => .{ .rlim_cur = 512 * 1024, .rlim_max = 8 * 1024 * 1024 },
             linux.RLIMIT_NPROC => .{ .rlim_cur = 1024, .rlim_max = 1024 },
             else => .{ .rlim_cur = linux.RLIM64_INFINITY, .rlim_max = linux.RLIM64_INFINITY },

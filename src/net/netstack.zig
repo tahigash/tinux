@@ -11,6 +11,9 @@ const vfs = @import("../fs/vfs.zig");
 const route = @import("route.zig");
 const dhcp = @import("dhcp.zig");
 const tcp = @import("tcp.zig");
+const netdev = @import("netdev.zig");
+const veth = @import("veth.zig");
+const bridge = @import("bridge.zig");
 
 pub const ETH_P_IP: u16 = 0x0800;
 pub const ETH_P_ARP: u16 = 0x0806;
@@ -200,9 +203,16 @@ fn seedDefaultRoutes() void {
 }
 
 pub fn init() void {
+    netdev.ensureInit();
+    veth.ensureInit();
+    bridge.init();
     for (&arp_table) |*e| e.* = .{};
     last_icmp_reply = .{};
     net_config = .{};
+    if (netdev.getByName("eth0")) |eth0| {
+        eth0.ip = net_config.ip;
+        eth0.netmask = net_config.netmask;
+    }
     seedDefaultRoutes();
     dhcp_client = dhcp.DhcpClient.init(virtio_net.mac_addr, 0x54494E55);
     tcp.kernelInit(0x1337_0000);
@@ -767,6 +777,10 @@ pub fn runDhcpClient() bool {
         .dhcp_bound = true,
         .configured = true,
     };
+    if (netdev.getByName("eth0")) |eth0| {
+        eth0.ip = l.ip;
+        eth0.netmask = l.netmask;
+    }
 
     route_table.clear();
     _ = route_table.addRoute(l.ip, l.netmask, ZERO_IP, 0);

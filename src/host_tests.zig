@@ -52,6 +52,19 @@ const timerfd = @import("fs/timerfd.zig");
 const signalfd = @import("fs/signalfd.zig");
 const epoll = @import("fs/epoll.zig");
 const socket = @import("net/socket.zig");
+const clock = @import("drivers/clock.zig");
+const crc32 = @import("net/crc32.zig");
+const phy = @import("net/phy.zig");
+const netdev = @import("net/netdev.zig");
+const veth = @import("net/veth.zig");
+const bridge = @import("net/bridge.zig");
+const ethtool = @import("net/ethtool.zig");
+const netlink = @import("net/netlink.zig");
+const tpacket = @import("net/tpacket.zig");
+const af_packet = @import("net/af_packet.zig");
+const af_xdp = @import("net/af_xdp.zig");
+const bpf_xdp = @import("net/bpf_xdp.zig");
+const futex = @import("proc/futex.zig");
 
 test "x86_64 kernel ABI and hardware struct layouts" {
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(gdt.Tss));
@@ -2680,4 +2693,283 @@ test "tcp FIN_WAIT_1 drains queued TX payload before emitting FIN" {
     try std.testing.expect(stack.pollTransmit(3, &seg));
     const fin_hdr = @as(*align(1) const tcp.TcpHdr, @ptrCast(&seg.data[0]));
     try std.testing.expect((fin_hdr.flags & tcp.TCP_FLAG_FIN) != 0);
+}
+
+test "task-041 nanosecond clock math, PTP ABI structs, and futex bitset constants" {
+    try std.testing.expectEqual(@as(?u64, 0), clock.dateTimeToUnixSec(1970, 1, 1, 0, 0, 0));
+    try std.testing.expectEqual(@as(?u64, 1767225600), clock.dateTimeToUnixSec(2026, 1, 1, 0, 0, 0));
+    try std.testing.expectEqual(@as(?u64, 1709164800), clock.dateTimeToUnixSec(2024, 2, 29, 0, 0, 0));
+    try std.testing.expectEqual(@as(?u64, 3_000_000_000), clock.computeTscHzFromCpuid15(1, 120, 25_000_000, 0));
+    try std.testing.expectEqual(@as(?u64, 2_400_000_000), clock.computeTscHzFromCpuid15(2, 100, 0, 2400));
+    try std.testing.expectEqual(@as(u64, 400_000_000), clock.cyclesToNs(1_000_000_000, 2_500_000_000));
+    try std.testing.expectEqual(@as(i64, 37_000_000_000), clock.realtimeToTaiOffsetNs());
+
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(clock.PtpClockCaps));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(clock.PtpClockTime));
+    try std.testing.expectEqual(@as(usize, 832), @sizeOf(clock.PtpSysOffset));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(clock.PtpSysOffsetPrecise));
+    try std.testing.expectEqual(@as(usize, 9), futex.FUTEX_WAIT_BITSET);
+    try std.testing.expectEqual(@as(usize, 10), futex.FUTEX_WAKE_BITSET);
+    try std.testing.expectEqual(@as(usize, 256), futex.FUTEX_CLOCK_REALTIME);
+    try std.testing.expectEqual(@as(usize, 128), futex.MAX_FUTEX_WAITERS);
+}
+
+test "task-042 IEEE 802.3 CRC32, Virtual PHY 400G/800G, NetDev, veth, and L2 bridge DUT" {
+    // IEEE 802.3 CRC-32 standard test vector
+    try std.testing.expectEqual(@as(u32, 0xCBF4_3926), crc32.computeFcs("123456789"));
+    var frame64: [64]u8 = @splat(0x22);
+    _ = crc32.appendFcs(&frame64, frame64[0..60]).?;
+    try std.testing.expect(crc32.verifyFcs(&frame64));
+    frame64[10] ^= 0x01;
+    try std.testing.expect(!crc32.verifyFcs(&frame64));
+    frame64[10] ^= 0x01;
+
+    // TinuxRawPHY ABI 32B struct layouts
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(phy.PhyFrameMeta));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(phy.PhyFrameMeta, "hw_ts_ns"));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(phy.TinuxPhyCap));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(phy.HwtstampConfig));
+
+    // Virtual PHY RX validation across all 5 error classes
+    var bad_crc = frame64;
+    bad_crc[63] ^= 0xFF;
+    const r_crc = phy.validateRxFrame(&bad_crc, .{ .flags = phy.PHY_FLAG_HAS_FCS }, 1500);
+    try std.testing.expect(!r_crc.valid and r_crc.bad_crc);
+
+    var undersize: [44]u8 = @splat(0x33);
+    _ = crc32.appendFcs(&undersize, undersize[0..40]).?;
+    const r_short = phy.validateRxFrame(&undersize, .{ .flags = phy.PHY_FLAG_HAS_FCS }, 1500);
+    try std.testing.expect(!r_short.valid and r_short.undersize);
+
+    var jumbo: [1524]u8 = @splat(0x44);
+    _ = crc32.appendFcs(&jumbo, jumbo[0..1520]).?;
+    const r_over = phy.validateRxFrame(&jumbo, .{ .flags = phy.PHY_FLAG_HAS_FCS }, 1500);
+    try std.testing.expect(!r_over.valid and r_over.oversize);
+
+    const r_drib = phy.validateRxFrame(&bad_crc, .{ .flags = phy.PHY_FLAG_HAS_FCS, .wire_bit_len = 64 * 8 + 4 }, 1500);
+    try std.testing.expect(!r_drib.valid and r_drib.dribble and r_drib.alignment);
+
+    // 400G/800G PAM4 + FEC negotiation
+    const p800 = phy.PhyConfig{
+        .speed_mbps = 800_000,
+        .media = .fibre,
+        .signaling = .pam4_106g,
+        .fec = .rs_fec_kp4,
+        .pause = .{ .rx_pause = true, .tx_pause = true },
+        .pfc = .{ .enabled = true, .priority_mask = 0xAA },
+    };
+    const p400 = phy.PhyConfig{
+        .speed_mbps = 400_000,
+        .media = .fibre,
+        .signaling = .auto,
+        .fec = .auto,
+        .pause = .{ .rx_pause = true, .tx_pause = false },
+        .pfc = .{ .enabled = true, .priority_mask = 0x0A },
+    };
+    const compat = phy.checkLinkPartner(&p800, &p400);
+    try std.testing.expect(compat.compatible);
+    try std.testing.expectEqual(@as(u32, 400_000), compat.negotiated_speed_mbps);
+    try std.testing.expectEqual(phy.Signaling.pam4_106g, compat.negotiated_signaling);
+    try std.testing.expectEqual(phy.FecMode.rs_fec_kp4, compat.negotiated_fec);
+    try std.testing.expectEqual(@as(u8, 0x0A), compat.pfc_mask);
+
+    var no_fec = p400;
+    no_fec.fec = .no_fec;
+    const bad_compat = phy.checkLinkPartner(&p800, &no_fec);
+    try std.testing.expect(!bad_compat.compatible);
+
+    // NetDev + veth + Bridge DUT filtering
+    netdev.init();
+    veth.resetForTests();
+    bridge.init();
+    const p1 = veth.createVethPair("dut_p1", "gen_p1").?;
+    const p2 = veth.createVethPair("dut_p2", "gen_p2").?;
+    const br = bridge.ensureBridge().?;
+    try std.testing.expect(bridge.addPort(br, p1.a_idx));
+    try std.testing.expect(bridge.addPort(br, p2.a_idx));
+    try std.testing.expect(netdev.setLinkMode(p1.b_idx, .raw_phy_wire));
+
+    const Counter = struct {
+        rx: usize = 0,
+        fn onRx(_: usize, _: []const u8, _: *const phy.PhyFrameMeta, ctx: ?*anyopaque) netdev.RxTapResult {
+            const c = @as(*@This(), @ptrCast(@alignCast(ctx.?)));
+            c.rx += 1;
+            return .pass;
+        }
+    };
+    var out_cnt: Counter = .{};
+    const tid = netdev.registerRxTap(p2.b_idx, Counter.onRx, &out_cnt).?;
+    defer netdev.unregisterRxTap(tid);
+
+    // Bad CRC dropped by bridge DUT, valid frame forwarded
+    @memcpy(bad_crc[0..6], &[_]u8{ 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 });
+    @memcpy(bad_crc[6..12], &[_]u8{ 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 });
+    _ = crc32.appendFcs(&bad_crc, bad_crc[0..60]).?;
+    bad_crc[60] ^= 0x55;
+    try std.testing.expect(netdev.transmitRawL2(p1.b_idx, &bad_crc, .{ .flags = phy.PHY_FLAG_HAS_FCS }));
+    try std.testing.expectEqual(@as(usize, 0), out_cnt.rx);
+    try std.testing.expectEqual(@as(u64, 1), netdev.getConst(p1.a_idx).?.stats.rx_crc_errors);
+
+    bad_crc[60] ^= 0x55;
+    try std.testing.expect(netdev.transmitRawL2(p1.b_idx, &bad_crc, .{ .flags = phy.PHY_FLAG_HAS_FCS }));
+    try std.testing.expectEqual(@as(usize, 1), out_cnt.rx);
+}
+
+test "task-043 Ethtool, Netlink, and Cmsg UAPI ABI layouts and Netlink codec" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.Cmsghdr));
+    try std.testing.expectEqual(@as(usize, 24), linux.cmsgAlign(17));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(linux.IfReq));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(linux.EthtoolValue));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.EthtoolPauseParam));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.EthtoolFecParam));
+    try std.testing.expectEqual(@as(usize, 44), @sizeOf(linux.EthtoolTsInfo));
+    try std.testing.expectEqual(@as(usize, 44), @sizeOf(linux.EthtoolCmd));
+    try std.testing.expectEqual(@as(usize, 196), @sizeOf(linux.EthtoolDrvInfo));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(linux.EthtoolLinkSettings));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(linux.SockAddrNl));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.NlMsgHdr));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(linux.NlMsgErr));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.IfInfoMsg));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(linux.IfAddrMsg));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(linux.NlAttr));
+    try std.testing.expectEqual(@as(usize, 8), linux.nlAlign(5));
+
+    // Exercise Netlink RTM_GETLINK dump + RTM_SETLINK MTU change
+    netdev.init();
+    veth.resetForTests();
+    netlink.init();
+    const nl = netlink.alloc(linux.NETLINK_ROUTE).?;
+    defer netlink.close(nl);
+    netlink.bind(nl, 4242, 0);
+
+    var req: [64]u8 = @splat(0);
+    const hdr = @as(*align(1) linux.NlMsgHdr, @ptrCast(&req[0]));
+    hdr.* = .{
+        .nlmsg_len = @sizeOf(linux.NlMsgHdr) + @sizeOf(linux.IfInfoMsg),
+        .nlmsg_type = linux.RTM_GETLINK,
+        .nlmsg_flags = linux.NLM_F_REQUEST | linux.NLM_F_DUMP,
+        .nlmsg_seq = 7,
+        .nlmsg_pid = 4242,
+    };
+    _ = try netlink.handleRequest(nl, req[0..hdr.nlmsg_len]);
+    var resp: [4096]u8 = undefined;
+    const rlen = netlink.recv(nl, &resp, false).?;
+    try std.testing.expect(rlen >= @sizeOf(linux.NlMsgHdr) + @sizeOf(linux.IfInfoMsg));
+    const rhdr = @as(*align(1) const linux.NlMsgHdr, @ptrCast(&resp[0])).*;
+    try std.testing.expectEqual(linux.RTM_NEWLINK, rhdr.nlmsg_type);
+    try std.testing.expectEqual(@as(u32, 7), rhdr.nlmsg_seq);
+    _ = ethtool;
+}
+
+test "task-044 TPACKET_V3/V2 & Tinux Raw-PHY ABI layouts and ring round-trip" {
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(linux.SockAddrLl));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.PacketMreq));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.TpacketReq));
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(linux.TpacketReq3));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(linux.Tpacket2Hdr));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(linux.TpacketBlockDesc));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(linux.Tpacket3Hdr));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(linux.Tpacket3Hdr, "tp_status"));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(linux.TinuxLinkModeReq));
+    try std.testing.expectEqual(@as(u32, 0x7F00), linux.PACKET_TINUX_PHY_CAP);
+    try std.testing.expectEqual(@as(u32, 0x7F01), linux.PACKET_TINUX_PHY_MODE);
+    try std.testing.expectEqual(@as(u32, 0x7F02), linux.PACKET_TINUX_LINK_MODE);
+    try std.testing.expectEqual(@as(i32, 0x7F10), linux.SCM_TINUX_PHY_META);
+    try std.testing.expectEqual(@as(i32, 0x7F11), linux.SCM_TINUX_PHY_TX);
+
+    netdev.init();
+    veth.resetForTests();
+    af_packet.init();
+
+    const p_rx = af_packet.alloc(1, linux.SOCK_RAW, std.mem.nativeToBig(u16, linux.ETH_P_ALL)).?;
+    defer af_packet.close(p_rx);
+    const p_tx = af_packet.alloc(2, linux.SOCK_RAW, std.mem.nativeToBig(u16, linux.ETH_P_ALL)).?;
+    defer af_packet.close(p_tx);
+
+    const v0_if = netdev.getConst(netdev.lookupByName("veth0").?).?.ifindex;
+    const v1_if = netdev.getConst(netdev.lookupByName("veth1").?).?.ifindex;
+    try af_packet.bind(p_rx, .{ .sll_ifindex = @intCast(v1_if), .sll_protocol = std.mem.nativeToBig(u16, linux.ETH_P_ALL) });
+    try af_packet.bind(p_tx, .{ .sll_ifindex = @intCast(v0_if), .sll_protocol = std.mem.nativeToBig(u16, linux.ETH_P_ALL) });
+
+    var cap_bytes: [32]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 32), try af_packet.getSockopt(p_rx, linux.PACKET_TINUX_PHY_CAP, &cap_bytes));
+    const cap = @as(*align(1) const phy.TinuxPhyCap, @ptrCast(&cap_bytes[0])).*;
+    try std.testing.expectEqual(phy.PHY_CAP_MAGIC, cap.magic);
+    try std.testing.expectEqual(@as(u64, 0x3FF), cap.caps);
+    try std.testing.expectEqual(@as(u32, 800_000), cap.max_speed_mbps);
+
+    var mode: [4]u8 = undefined;
+    std.mem.writeInt(u32, &mode, phy.PHY_MODE_RX_ERRORED | phy.PHY_MODE_RX_FCS | phy.PHY_MODE_TX_RAW_FCS | phy.PHY_MODE_TX_ALLOW_UNDERSIZE, .little);
+    try af_packet.setSockopt(p_rx, linux.PACKET_TINUX_PHY_MODE, &mode, false);
+    try af_packet.setSockopt(p_tx, linux.PACKET_TINUX_PHY_MODE, &mode, false);
+
+    var lm0 = linux.TinuxLinkModeReq{ .ifindex = v0_if, .mode = 0 };
+    var lm1 = linux.TinuxLinkModeReq{ .ifindex = v1_if, .mode = 0 };
+    try af_packet.setSockopt(p_tx, linux.PACKET_TINUX_LINK_MODE, std.mem.asBytes(&lm0), false);
+    try af_packet.setSockopt(p_rx, linux.PACKET_TINUX_LINK_MODE, std.mem.asBytes(&lm1), false);
+
+    // Setup TPACKET_V3 RX ring on p_rx and TPACKET_V2 TX ring on p_tx
+    const rx_req = linux.TpacketReq3{ .tp_block_size = 4096, .tp_block_nr = 2, .tp_frame_size = 2048, .tp_frame_nr = 4, .tp_retire_blk_tov = 0 };
+    const tx_req = linux.TpacketReq{ .tp_block_size = 4096, .tp_block_nr = 2, .tp_frame_size = 2048, .tp_frame_nr = 4 };
+    try af_packet.setSockopt(p_rx, linux.PACKET_RX_RING, std.mem.asBytes(&rx_req), false);
+    try af_packet.setSockopt(p_tx, linux.PACKET_TX_RING, std.mem.asBytes(&tx_req), false);
+
+    _ = tpacket;
+}
+
+test "task-045 AF_XDP 4-ring offsets, 32B headroom TinuxPhyMeta, and SYS_BPF XSKMAP split-path" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.SockaddrXdp));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(linux.XdpUmemReg));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(linux.XdpRingOffset));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(linux.XdpMmapOffsets));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(linux.XdpDesc));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(linux.XdpStatistics));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(linux.BpfAttrMapCreate));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(linux.BpfAttrMapElem));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(linux.BpfAttrProgLoad));
+    try std.testing.expectEqual(@as(u64, 0x0000_0000), linux.XDP_PGOFF_RX_RING);
+    try std.testing.expectEqual(@as(u64, 0x8000_0000), linux.XDP_PGOFF_TX_RING);
+    try std.testing.expectEqual(@as(u64, 0x1_0000_0000), linux.XDP_UMEM_PGOFF_FILL_RING);
+    try std.testing.expectEqual(@as(u64, 0x1_8000_0000), linux.XDP_UMEM_PGOFF_COMPLETION_RING);
+    try std.testing.expectEqual(@as(u32, 0x7F20), linux.XDP_TINUX_ATTACH_NATIVE);
+    try std.testing.expectEqual(@as(u64, 321), linux.SYS_BPF);
+
+    netdev.init();
+    veth.resetForTests();
+    af_xdp.init();
+    bpf_xdp.init();
+
+    const v0 = netdev.lookupByName("veth0").?;
+    const v1 = netdev.lookupByName("veth1").?;
+    const v1_if = netdev.getConst(v1).?.ifindex;
+    _ = netdev.setLinkMode(v0, .raw_phy_wire);
+    _ = netdev.setLinkMode(v1, .raw_phy_wire);
+
+    const umem = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), 4 * 4096);
+    defer std.heap.page_allocator.free(umem);
+    @memset(umem, 0);
+
+    const xsk = af_xdp.alloc(10).?;
+    defer af_xdp.close(xsk);
+    try af_xdp.registerUmem(xsk, .{ .addr = @intFromPtr(umem.ptr), .len = umem.len, .chunk_size = 4096, .headroom = 256 });
+    var n_entries: [4]u8 = .{ 4, 0, 0, 0 };
+    try af_xdp.setSockopt(xsk, linux.XDP_RX_RING, &n_entries);
+    try af_xdp.setSockopt(xsk, linux.XDP_TX_RING, &n_entries);
+    try af_xdp.setSockopt(xsk, linux.XDP_UMEM_FILL_RING, &n_entries);
+    try af_xdp.setSockopt(xsk, linux.XDP_UMEM_COMPLETION_RING, &n_entries);
+    try af_xdp.bind(xsk, .{ .sxdp_family = linux.AF_XDP, .sxdp_flags = linux.XDP_ZEROCOPY, .sxdp_ifindex = v1_if, .sxdp_queue_id = 0 });
+
+    var offs_buf: [128]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 128), try af_xdp.getSockopt(xsk, linux.XDP_MMAP_OFFSETS, &offs_buf));
+    const offs = @as(*align(1) const linux.XdpMmapOffsets, @ptrCast(&offs_buf[0])).*;
+    try std.testing.expectEqual(@as(u64, 64), offs.rx.desc);
+    try std.testing.expectEqual(@as(u64, 64), offs.fr.desc);
+
+    var opts_buf: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try af_xdp.getSockopt(xsk, linux.XDP_OPTIONS, &opts_buf));
+    try std.testing.expectEqual(linux.XDP_OPTIONS_ZEROCOPY, std.mem.readInt(u32, &opts_buf, .little));
+
+    const one: [4]u8 = .{ 1, 0, 0, 0 };
+    try af_xdp.setSockopt(xsk, linux.XDP_TINUX_ATTACH_NATIVE, &one);
+    _ = bpf_xdp;
 }

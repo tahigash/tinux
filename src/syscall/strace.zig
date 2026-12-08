@@ -264,6 +264,7 @@ pub fn syscallName(num: u64) []const u8 {
         316 => "renameat2",
         317 => "seccomp",
         318 => "getrandom",
+        321 => "bpf",
         332 => "statx",
         334 => "rseq",
         425 => "io_uring_setup",
