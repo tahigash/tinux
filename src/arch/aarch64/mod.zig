@@ -107,6 +107,14 @@ pub const cpu = struct {
         }
         return tls_base_shadow;
     }
+
+    pub fn saveFpuState(state: *align(16) [512]u8) void {
+        _ = state;
+    }
+
+    pub fn restoreFpuState(state: *align(16) const [512]u8) void {
+        _ = state;
+    }
 };
 
 pub const irq = struct {
@@ -498,6 +506,13 @@ pub const entropy = struct {
 };
 
 pub const time = struct {
+    pub const CpuidResult = struct {
+        eax: u32 = 0,
+        ebx: u32 = 0,
+        ecx: u32 = 0,
+        edx: u32 = 0,
+    };
+
     pub inline fn readCycles() u64 {
         if (comptime is_aarch64_freestanding) {
             return asm volatile ("mrs %[ret], cntvct_el0"
@@ -505,6 +520,10 @@ pub const time = struct {
             );
         }
         return 0;
+    }
+
+    pub fn cpuid(_: u32, _: u32) CpuidResult {
+        return .{};
     }
 };
 

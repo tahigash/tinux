@@ -3,6 +3,7 @@
 // Linux-compatible epoll instance table with EPOLLET/EPOLLONESHOT & snapshot-before-poll.
 
 const std = @import("std");
+const heap = @import("../mm/heap.zig");
 const vfs = @import("vfs.zig");
 const pipe = @import("pipe.zig");
 const eventfd = @import("eventfd.zig");
@@ -16,8 +17,8 @@ const spinlock = @import("../sync/spinlock.zig");
 const Errno = @import("../uapi/errno.zig").Errno;
 const linux_uapi = @import("../uapi/linux.zig");
 
-pub const MAX_EPOLL_INSTANCES: usize = 32;
-pub const MAX_EPOLL_ITEMS: usize = 64;
+pub const MAX_EPOLL_INSTANCES: usize = 64;
+pub const MAX_EPOLL_ITEMS: usize = 256;
 
 pub const EPOLL_CTL_ADD: usize = 1;
 pub const EPOLL_CTL_DEL: usize = 2;
@@ -43,6 +44,7 @@ pub const EpollItem = struct {
     data: u64 = 0,
     last_ready: u32 = 0,
     oneshot_disabled: bool = false,
+    edge_gen: u64 = 0,
 };
 
 pub const EpollInstance = struct {
@@ -52,44 +54,69 @@ pub const EpollInstance = struct {
 };
 
 var epoll_lock: spinlock.IrqSpinLock = .init(.ipc_or_sock);
-var instances: [MAX_EPOLL_INSTANCES]EpollInstance = @splat(.{});
+var instances: [MAX_EPOLL_INSTANCES]?*EpollInstance = @splat(null);
 
 pub fn init() void {
-    const guard = epoll_lock.acquire();
-    defer guard.release();
-    for (&instances) |*inst| {
-        inst.* = .{};
+    var old: [MAX_EPOLL_INSTANCES]?*EpollInstance = @splat(null);
+    {
+        const guard = epoll_lock.acquire();
+        defer guard.release();
+        old = instances;
+        instances = @splat(null);
+    }
+    const alloc_iface = heap.allocator();
+    for (old) |inst_opt| {
+        if (inst_opt) |inst| {
+            alloc_iface.destroy(inst);
+        }
     }
 }
 
 pub fn alloc() ?usize {
+    const new_inst = heap.allocator().create(EpollInstance) catch return null;
+    new_inst.* = .{ .in_use = true, .ref_count = 1 };
+
     const guard = epoll_lock.acquire();
     defer guard.release();
-    for (&instances, 0..) |*inst, idx| {
-        if (!inst.in_use) {
-            inst.* = .{ .in_use = true, .ref_count = 1 };
+    for (&instances, 0..) |*slot, idx| {
+        if (slot.* == null) {
+            slot.* = new_inst;
             return idx;
         }
     }
+    heap.allocator().destroy(new_inst);
     return null;
 }
 
 pub fn retain(idx: usize) void {
     const guard = epoll_lock.acquire();
     defer guard.release();
-    if (idx < MAX_EPOLL_INSTANCES and instances[idx].in_use) {
-        instances[idx].ref_count += 1;
+    if (idx < MAX_EPOLL_INSTANCES) {
+        if (instances[idx]) |inst| {
+            if (inst.in_use) inst.ref_count += 1;
+        }
     }
 }
 
 pub fn close(idx: usize) void {
-    const guard = epoll_lock.acquire();
-    defer guard.release();
-    if (idx < MAX_EPOLL_INSTANCES and instances[idx].in_use) {
-        if (instances[idx].ref_count > 0) instances[idx].ref_count -= 1;
-        if (instances[idx].ref_count == 0) {
-            instances[idx] = .{};
+    var to_free: ?*EpollInstance = null;
+    {
+        const guard = epoll_lock.acquire();
+        defer guard.release();
+        if (idx < MAX_EPOLL_INSTANCES) {
+            if (instances[idx]) |inst| {
+                if (inst.in_use) {
+                    if (inst.ref_count > 0) inst.ref_count -= 1;
+                    if (inst.ref_count == 0) {
+                        to_free = inst;
+                        instances[idx] = null;
+                    }
+                }
+            }
         }
+    }
+    if (to_free) |inst| {
+        heap.allocator().destroy(inst);
     }
 }
 
@@ -108,13 +135,36 @@ pub fn evaluateEpollItem(item: *EpollItem, raw_ready: u32) u32 {
     return out;
 }
 
+fn unwrapFdTableConst(fd_table_arg: anytype) *const [vfs.MAX_OPEN_FILES]vfs.FdEntry {
+    const T = @TypeOf(fd_table_arg);
+    if (T == *const [vfs.MAX_OPEN_FILES]vfs.FdEntry or T == *[vfs.MAX_OPEN_FILES]vfs.FdEntry) {
+        return fd_table_arg;
+    }
+    if (T == *const *[vfs.MAX_OPEN_FILES]vfs.FdEntry or T == **[vfs.MAX_OPEN_FILES]vfs.FdEntry or
+        T == *const *const [vfs.MAX_OPEN_FILES]vfs.FdEntry)
+    {
+        return fd_table_arg.*;
+    }
+    @compileError("expected fd_table pointer, got " ++ @typeName(T));
+}
+
+fn unwrapFdTableOpt(fd_table_arg: anytype) ?*const [vfs.MAX_OPEN_FILES]vfs.FdEntry {
+    const T = @TypeOf(fd_table_arg);
+    if (T == @TypeOf(null)) return null;
+    if (@typeInfo(T) == .optional) {
+        return if (fd_table_arg) |inner| unwrapFdTableConst(inner) else null;
+    }
+    return unwrapFdTableConst(fd_table_arg);
+}
+
 pub fn queryFdMask(
     entry: *const vfs.FdEntry,
-    fd_table: ?*const [vfs.MAX_OPEN_FILES]vfs.FdEntry,
+    fd_table_arg: anytype,
     pending_signals: u64,
     now_ticks: u64,
     depth: u8,
 ) u32 {
+    const fd_table = unwrapFdTableOpt(fd_table_arg);
     if (entry.kind == .EPOLL) {
         if (depth == 0 and fd_table != null) {
             return if (hasReadyEvents(entry.node_idx, fd_table.?, pending_signals, now_ticks, 1)) EPOLLIN else 0;
@@ -159,11 +209,13 @@ pub fn checkFdReady(
 pub fn clearEdgeForObject(kind: vfs.FdKind, node_idx: usize, bits: u32) void {
     const guard = epoll_lock.acquire();
     defer guard.release();
-    for (&instances) |*inst| {
+    for (instances) |inst_opt| {
+        const inst = inst_opt orelse continue;
         if (!inst.in_use) continue;
         for (&inst.items) |*it| {
             if (it.in_use and it.fd_kind == kind and it.node_idx == node_idx) {
                 it.last_ready &= ~bits;
+                it.edge_gen +%= 1;
             }
         }
     }
@@ -179,8 +231,9 @@ pub fn ctl(
 ) Errno!void {
     const guard = epoll_lock.acquire();
     defer guard.release();
-    if (idx >= MAX_EPOLL_INSTANCES or !instances[idx].in_use) return Errno.EBADF;
-    const inst = &instances[idx];
+    if (idx >= MAX_EPOLL_INSTANCES) return Errno.EBADF;
+    const inst = instances[idx] orelse return Errno.EBADF;
+    if (!inst.in_use) return Errno.EBADF;
     switch (op) {
         EPOLL_CTL_ADD => {
             for (&inst.items) |*it| {
@@ -197,6 +250,7 @@ pub fn ctl(
                         .data = ev.data,
                         .last_ready = 0,
                         .oneshot_disabled = false,
+                        .edge_gen = it.edge_gen +% 1,
                     };
                     return;
                 }
@@ -221,6 +275,7 @@ pub fn ctl(
                     it.data = ev.data;
                     it.last_ready = 0;
                     it.oneshot_disabled = false;
+                    it.edge_gen +%= 1;
                     return;
                 }
             }
@@ -232,21 +287,29 @@ pub fn ctl(
 
 pub fn hasReadyEvents(
     idx: usize,
-    fd_table: *const [vfs.MAX_OPEN_FILES]vfs.FdEntry,
+    fd_table_arg: anytype,
     pending_signals: u64,
     now_ticks: u64,
     depth: u8,
 ) bool {
-    var snap: [MAX_EPOLL_ITEMS]EpollItem = undefined;
+    const fd_table = unwrapFdTableConst(fd_table_arg);
+    var snap: [MAX_EPOLL_ITEMS]EpollItem = @splat(.{});
+    var snap_count: usize = 0;
     {
         const guard = epoll_lock.acquire();
         defer guard.release();
-        if (idx >= MAX_EPOLL_INSTANCES or !instances[idx].in_use) return false;
-        snap = instances[idx].items;
+        if (idx >= MAX_EPOLL_INSTANCES) return false;
+        const inst = instances[idx] orelse return false;
+        if (!inst.in_use) return false;
+        for (inst.items) |it| {
+            if (it.in_use and !it.oneshot_disabled) {
+                snap[snap_count] = it;
+                snap_count += 1;
+            }
+        }
     }
 
-    for (snap) |it| {
-        if (!it.in_use or it.oneshot_disabled) continue;
+    for (snap[0..snap_count]) |it| {
         if (it.fd >= vfs.MAX_OPEN_FILES or fd_table[it.fd].kind == .UNUSED) continue;
         const raw = queryFdMask(&fd_table[it.fd], fd_table, pending_signals, now_ticks, depth);
         const mask = (it.events & ~(EPOLLONESHOT | EPOLLET)) | EPOLLERR | EPOLLHUP;
@@ -259,40 +322,57 @@ pub fn hasReadyEvents(
 
 pub fn collectReadyEvents(
     idx: usize,
-    fd_table: *const [vfs.MAX_OPEN_FILES]vfs.FdEntry,
+    fd_table_arg: anytype,
     pending_signals: u64,
     now_ticks: u64,
     out_events: []LinuxEpollEvent,
 ) usize {
-    var snap: [MAX_EPOLL_ITEMS]EpollItem = undefined;
+    const fd_table = unwrapFdTableConst(fd_table_arg);
+    var snap_slots: [MAX_EPOLL_ITEMS]usize = undefined;
+    var snap_items: [MAX_EPOLL_ITEMS]EpollItem = undefined;
+    var snap_count: usize = 0;
     {
         const guard = epoll_lock.acquire();
         defer guard.release();
-        if (idx >= MAX_EPOLL_INSTANCES or !instances[idx].in_use) return 0;
-        snap = instances[idx].items;
+        if (idx >= MAX_EPOLL_INSTANCES) return 0;
+        const inst = instances[idx] orelse return 0;
+        if (!inst.in_use) return 0;
+        for (inst.items, 0..) |it, slot| {
+            if (it.in_use) {
+                snap_slots[snap_count] = slot;
+                snap_items[snap_count] = it;
+                snap_count += 1;
+            }
+        }
     }
 
     var raw_masks: [MAX_EPOLL_ITEMS]u32 = @splat(0);
     var valid: [MAX_EPOLL_ITEMS]bool = @splat(false);
-    for (snap, 0..) |it, slot| {
-        if (!it.in_use) continue;
+    for (snap_items[0..snap_count], 0..) |it, i| {
         if (it.fd >= vfs.MAX_OPEN_FILES or fd_table[it.fd].kind == .UNUSED) continue;
-        raw_masks[slot] = queryFdMask(&fd_table[it.fd], fd_table, pending_signals, now_ticks, 0);
-        valid[slot] = true;
+        raw_masks[i] = queryFdMask(&fd_table[it.fd], fd_table, pending_signals, now_ticks, 0);
+        valid[i] = true;
     }
 
     var ready_count: usize = 0;
     {
         const guard = epoll_lock.acquire();
         defer guard.release();
-        if (idx >= MAX_EPOLL_INSTANCES or !instances[idx].in_use) return 0;
-        const inst = &instances[idx];
-        for (snap, 0..) |s, slot| {
-            if (!valid[slot]) continue;
+        if (idx >= MAX_EPOLL_INSTANCES) return 0;
+        const inst = instances[idx] orelse return 0;
+        if (!inst.in_use) return 0;
+        for (snap_items[0..snap_count], 0..) |s, i| {
+            if (!valid[i]) continue;
+            if (ready_count >= out_events.len) break;
+            const slot = snap_slots[i];
             const live = &inst.items[slot];
-            if (!live.in_use or live.fd != s.fd or live.events != s.events or live.data != s.data) continue;
-            const out = evaluateEpollItem(live, raw_masks[slot]);
-            if (out != 0 and ready_count < out_events.len) {
+            if (!live.in_use or live.fd != s.fd or live.fd_kind != s.fd_kind or live.node_idx != s.node_idx or
+                live.events != s.events or live.data != s.data or live.edge_gen != s.edge_gen)
+            {
+                continue;
+            }
+            const out = evaluateEpollItem(live, raw_masks[i]);
+            if (out != 0) {
                 out_events[ready_count] = .{ .events = out, .data = live.data };
                 ready_count += 1;
             }

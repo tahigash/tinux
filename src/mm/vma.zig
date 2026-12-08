@@ -16,7 +16,7 @@ pub const USER_ADDR_MAX: usize = 0x0000_8000_0000_0000;
 pub const DEFAULT_MMAP_BASE: usize = 0x2000_0000;
 pub const USER_STACK_LIMIT: usize = 0x17F0_0000;
 
-pub const MAX_VMAS: usize = 128;
+pub const MAX_VMAS: usize = 512;
 
 pub const VmaFlags = packed struct(u8) {
     shared: bool = false,
@@ -76,6 +76,25 @@ pub const VmaTable = struct {
         if (self.count >= MAX_VMAS) return error.TableFull;
         self.items[self.count] = entry;
         self.count += 1;
+    }
+
+    fn insertAt(self: *VmaTable, idx: usize, entry: Vma) VmaError!void {
+        if (self.count >= MAX_VMAS) return error.TableFull;
+        var pos = self.count;
+        while (pos > idx) : (pos -= 1) {
+            self.items[pos] = self.items[pos - 1];
+        }
+        self.items[idx] = entry;
+        self.count += 1;
+    }
+
+    fn removeAt(self: *VmaTable, idx: usize) void {
+        var pos = idx;
+        while (pos + 1 < self.count) : (pos += 1) {
+            self.items[pos] = self.items[pos + 1];
+        }
+        self.count -= 1;
+        self.items[self.count] = .{};
     }
 
     pub fn find(self: *VmaTable, addr: usize) ?*Vma {
@@ -166,23 +185,44 @@ pub const VmaTable = struct {
         self.count += 1;
     }
 
+    fn countAfterRemove(self: *const VmaTable, start: usize, end: usize) usize {
+        var cnt: usize = 0;
+        for (self.items[0..self.count]) |v| {
+            if (v.end <= start or v.start >= end) {
+                cnt += 1;
+                continue;
+            }
+            if (v.start < start) cnt += 1;
+            if (end < v.end) cnt += 1;
+        }
+        return cnt;
+    }
+
     pub fn insertOverwrite(self: *VmaTable, new_vma: Vma) VmaError!void {
         if (!Vma.isValidRange(new_vma.start, new_vma.end)) return error.InvalidRange;
-        var next = self.*;
-        try next.removeRange(new_vma.start, new_vma.end);
-        try next.insert(new_vma);
-        self.* = next;
+        if (self.countAfterRemove(new_vma.start, new_vma.end) + 1 > MAX_VMAS) {
+            return error.TableFull;
+        }
+        try self.removeRange(new_vma.start, new_vma.end);
+        try self.insert(new_vma);
     }
 
     /// Inserts `new_vma`, unioning `prot` on any overlapping sub-range (used for ELF PT_LOAD boundaries).
     pub fn insertOrMergeProt(self: *VmaTable, new_vma: Vma) VmaError!void {
         if (!Vma.isValidRange(new_vma.start, new_vma.end)) return error.InvalidRange;
-        var next = self.*;
+        // Estimate worst-case slot growth before mutating so TableFull leaves `self` untouched.
+        var extra: usize = 1;
+        for (self.items[0..self.count]) |ex| {
+            if (ex.end <= new_vma.start or ex.start >= new_vma.end) continue;
+            extra += 3;
+        }
+        if (self.count + extra > MAX_VMAS) return error.TableFull;
+
         var cursor = new_vma.start;
         while (cursor < new_vma.end) {
             var ov_idx: ?usize = null;
-            for (0..next.count) |i| {
-                const ex = next.items[i];
+            for (0..self.count) |i| {
+                const ex = self.items[i];
                 if (ex.end <= cursor) continue;
                 if (ex.start >= new_vma.end) break;
                 ov_idx = i;
@@ -191,26 +231,25 @@ pub const VmaTable = struct {
             if (ov_idx == null) {
                 var tail = new_vma;
                 tail.start = cursor;
-                try next.insert(tail);
+                try self.insert(tail);
                 break;
             }
 
-            const ex = next.items[ov_idx.?];
+            const ex = self.items[ov_idx.?];
             if (cursor < ex.start) {
                 var gap = new_vma;
                 gap.start = cursor;
                 gap.end = ex.start;
-                try next.insert(gap);
+                try self.insert(gap);
                 cursor = ex.start;
                 continue;
             }
 
             const ov_end = @min(ex.end, new_vma.end);
             const merged_prot = ex.prot | new_vma.prot;
-            try next.updateProtRange(cursor, ov_end, merged_prot);
+            try self.updateProtRange(cursor, ov_end, merged_prot);
             cursor = ov_end;
         }
-        self.* = next;
     }
 
     pub fn removeRange(self: *VmaTable, start: usize, end: usize) VmaError!void {
@@ -218,22 +257,23 @@ pub const VmaTable = struct {
             return error.InvalidRange;
         }
         if (start == end) return;
+        if (self.countAfterRemove(start, end) > MAX_VMAS) return error.TableFull;
 
-        var next: VmaTable = .{};
-        for (self.items[0..self.count]) |v| {
-            if (v.end <= start or v.start >= end) {
-                try next.pushEntry(v);
+        var i: usize = 0;
+        while (i < self.count) {
+            const v = self.items[i];
+            if (v.end <= start) {
+                i += 1;
                 continue;
             }
-            if (v.start < start) {
+            if (v.start >= end) break;
+
+            if (v.start < start and end < v.end) {
                 var left = v;
                 left.end = start;
                 if (left.kind == .file_mmap) {
                     left.file_len = @min(left.file_len, start - left.start);
                 }
-                try next.pushEntry(left);
-            }
-            if (end < v.end) {
                 var right = v;
                 const delta = end - v.start;
                 right.start = end;
@@ -241,10 +281,27 @@ pub const VmaTable = struct {
                     right.file_offset += delta;
                     right.file_len -|= delta;
                 }
-                try next.pushEntry(right);
+                self.items[i] = left;
+                try self.insertAt(i + 1, right);
+                break;
+            } else if (v.start < start) {
+                self.items[i].end = start;
+                if (v.kind == .file_mmap) {
+                    self.items[i].file_len = @min(v.file_len, start - v.start);
+                }
+                i += 1;
+            } else if (end < v.end) {
+                const delta = end - v.start;
+                self.items[i].start = end;
+                if (v.kind == .file_mmap) {
+                    self.items[i].file_offset += delta;
+                    self.items[i].file_len -|= delta;
+                }
+                break;
+            } else {
+                self.removeAt(i);
             }
         }
-        self.* = next;
     }
 
     pub fn updateProtRange(self: *VmaTable, start: usize, end: usize, new_prot: u32) VmaError!void {
@@ -255,46 +312,68 @@ pub const VmaTable = struct {
         if (start < USER_ADDR_MIN or end > USER_ADDR_MAX) return error.InvalidRange;
         if (!self.isCovered(start, end)) return error.UnmappedGap;
 
-        var next: VmaTable = .{};
+        var needed: usize = 0;
         for (self.items[0..self.count]) |v| {
             if (v.end <= start or v.start >= end) {
-                try next.pushEntry(v);
+                needed += 1;
                 continue;
             }
+            if (v.start < start) needed += 1;
+            needed += 1;
+            if (end < v.end) needed += 1;
+        }
+        if (needed > MAX_VMAS) return error.TableFull;
+
+        var i: usize = 0;
+        while (i < self.count) {
+            const v = self.items[i];
+            if (v.end <= start) {
+                i += 1;
+                continue;
+            }
+            if (v.start >= end) break;
+
             if (v.start < start) {
                 var left = v;
                 left.end = start;
                 if (left.kind == .file_mmap) {
                     left.file_len = @min(left.file_len, start - left.start);
                 }
-                try next.pushEntry(left);
+                var rest = v;
+                const delta = start - v.start;
+                rest.start = start;
+                if (rest.kind == .file_mmap) {
+                    rest.file_offset += delta;
+                    rest.file_len -|= delta;
+                }
+                self.items[i] = left;
+                try self.insertAt(i + 1, rest);
+                i += 1;
+                continue;
             }
-
-            const mid_start = @max(v.start, start);
-            const mid_end = @min(v.end, end);
-            var mid = v;
-            const mid_delta = mid_start - v.start;
-            mid.start = mid_start;
-            mid.end = mid_end;
-            mid.prot = new_prot;
-            if (mid.kind == .file_mmap) {
-                mid.file_offset += mid_delta;
-                mid.file_len = @min(v.file_len -| mid_delta, mid_end - mid_start);
-            }
-            try next.pushEntry(mid);
 
             if (end < v.end) {
+                var mid = v;
+                mid.end = end;
+                mid.prot = new_prot;
+                if (mid.kind == .file_mmap) {
+                    mid.file_len = @min(v.file_len, end - v.start);
+                }
                 var right = v;
-                const right_delta = end - v.start;
+                const delta = end - v.start;
                 right.start = end;
                 if (right.kind == .file_mmap) {
-                    right.file_offset += right_delta;
-                    right.file_len -|= right_delta;
+                    right.file_offset += delta;
+                    right.file_len -|= delta;
                 }
-                try next.pushEntry(right);
+                self.items[i] = mid;
+                try self.insertAt(i + 1, right);
+                break;
             }
+
+            self.items[i].prot = new_prot;
+            i += 1;
         }
-        self.* = next;
     }
 
     pub fn findFreeRegion(

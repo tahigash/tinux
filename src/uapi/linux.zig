@@ -157,6 +157,7 @@ pub const SYS_GETCPU: u64 = 309;
 pub const SYS_RENAMEAT2: u64 = 316;
 pub const SYS_SECCOMP: u64 = 317;
 pub const SYS_GETRANDOM: u64 = 318;
+pub const SYS_BPF: u64 = 321;
 pub const SYS_STATX: u64 = 332;
 pub const SYS_IO_URING_SETUP: u64 = 425;
 pub const SYS_IO_URING_ENTER: u64 = 426;
@@ -870,4 +871,828 @@ pub const LinuxSigAltStack = extern struct {
         std.debug.assert(@offsetOf(LinuxSigAltStack, "ss_flags") == 8);
         std.debug.assert(@offsetOf(LinuxSigAltStack, "ss_size") == 16);
     }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 3: Dataplane Networking, Netlink, Ethtool, AF_PACKET, AF_XDP, BPF
+// ---------------------------------------------------------------------------
+
+pub const AF_UNIX: u16 = 1;
+pub const AF_INET: u16 = 2;
+pub const AF_NETLINK: u16 = 16;
+pub const AF_PACKET: u16 = 17;
+pub const AF_XDP: u16 = 44;
+
+pub const SOCK_STREAM: u32 = 1;
+pub const SOCK_DGRAM: u32 = 2;
+pub const SOCK_RAW: u32 = 3;
+
+pub const NETLINK_ROUTE: u32 = 0;
+
+pub const SOL_IP: u32 = 0;
+pub const SOL_SOCKET: u32 = 1;
+pub const IPPROTO_TCP: u32 = 6;
+pub const SOL_PACKET: u32 = 263;
+pub const SOL_XDP: u32 = 283;
+
+pub const SO_REUSEADDR: u32 = 2;
+pub const SO_TYPE: u32 = 3;
+pub const SO_ERROR: u32 = 4;
+pub const SO_SNDBUF: u32 = 7;
+pub const SO_RCVBUF: u32 = 8;
+pub const SO_KEEPALIVE: u32 = 9;
+pub const SO_REUSEPORT: u32 = 15;
+pub const SO_RCVTIMEO: u32 = 20;
+pub const SO_SNDTIMEO: u32 = 21;
+pub const SO_BINDTODEVICE: u32 = 25;
+pub const SO_ACCEPTCONN: u32 = 30;
+pub const SO_TIMESTAMPING: u32 = 37;
+pub const SO_NOFCS: u32 = 43;
+pub const SO_TXTIME: u32 = 61;
+
+pub const IP_TTL: u32 = 2;
+pub const IP_PKTINFO: u32 = 8;
+
+pub const SCM_TIMESTAMPING: i32 = 37;
+pub const SCM_TXTIME: i32 = 61;
+
+pub const SOF_TIMESTAMPING_TX_HARDWARE: u32 = 1 << 0;
+pub const SOF_TIMESTAMPING_TX_SOFTWARE: u32 = 1 << 1;
+pub const SOF_TIMESTAMPING_RX_HARDWARE: u32 = 1 << 2;
+pub const SOF_TIMESTAMPING_RX_SOFTWARE: u32 = 1 << 3;
+pub const SOF_TIMESTAMPING_SOFTWARE: u32 = 1 << 4;
+pub const SOF_TIMESTAMPING_RAW_HARDWARE: u32 = 1 << 6;
+pub const SOF_TIMESTAMPING_OPT_TSONLY: u32 = 1 << 11;
+
+pub const MSG_PEEK: u32 = 0x02;
+pub const MSG_CTRUNC: i32 = 0x08;
+pub const MSG_TRUNC: i32 = 0x20;
+pub const MSG_DONTWAIT: u32 = 0x40;
+
+pub const FIONBIO: usize = 0x5421;
+pub const SIOCGIFNAME: usize = 0x8910;
+pub const SIOCGIFFLAGS: usize = 0x8913;
+pub const SIOCSIFFLAGS: usize = 0x8914;
+pub const SIOCGIFADDR: usize = 0x8915;
+pub const SIOCSIFADDR: usize = 0x8916;
+pub const SIOCGIFMTU: usize = 0x8921;
+pub const SIOCSIFMTU: usize = 0x8922;
+pub const SIOCGIFHWADDR: usize = 0x8927;
+pub const SIOCGIFINDEX: usize = 0x8933;
+pub const SIOCETHTOOL: usize = 0x8946;
+pub const SIOCSHWTSTAMP: usize = 0x89B0;
+pub const SIOCGHWTSTAMP: usize = 0x89B1;
+
+pub const Cmsghdr = extern struct {
+    cmsg_len: usize = 0,
+    cmsg_level: i32 = 0,
+    cmsg_type: i32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(Cmsghdr) == 16);
+        std.debug.assert(@offsetOf(Cmsghdr, "cmsg_level") == 8);
+        std.debug.assert(@offsetOf(Cmsghdr, "cmsg_type") == 12);
+    }
+};
+
+pub inline fn cmsgAlign(len: usize) usize {
+    return (len + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+}
+
+pub const SockTxtime = extern struct {
+    clockid: i32 = 1,
+    flags: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(SockTxtime) == 8);
+    }
+};
+
+pub const InPktInfo = extern struct {
+    ipi_ifindex: i32 = 0,
+    ipi_spec_dst: u32 = 0,
+    ipi_addr: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(InPktInfo) == 12);
+    }
+};
+
+pub const SockAddrGeneric = extern struct {
+    sa_family: u16 = 0,
+    sa_data: [14]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(SockAddrGeneric) == 16);
+    }
+};
+
+pub const IfReq = extern struct {
+    ifr_name: [16]u8 = @splat(0),
+    ifr_ifru: extern union {
+        addr: SockAddrGeneric,
+        flags: i16,
+        ifindex: i32,
+        mtu: i32,
+        data: usize,
+        raw: [24]u8,
+    } = .{ .raw = @splat(0) },
+
+    comptime {
+        std.debug.assert(@sizeOf(IfReq) == 40);
+        std.debug.assert(@offsetOf(IfReq, "ifr_ifru") == 16);
+    }
+};
+
+// Ethtool UAPI
+pub const ETHTOOL_GSET: u32 = 0x00000001;
+pub const ETHTOOL_SSET: u32 = 0x00000002;
+pub const ETHTOOL_GDRVINFO: u32 = 0x00000003;
+pub const ETHTOOL_GLINK: u32 = 0x0000000A;
+pub const ETHTOOL_GPAUSEPARAM: u32 = 0x00000012;
+pub const ETHTOOL_SPAUSEPARAM: u32 = 0x00000013;
+pub const ETHTOOL_GFEATURES: u32 = 0x0000003A;
+pub const ETHTOOL_SFEATURES: u32 = 0x0000003B;
+pub const ETHTOOL_GET_TS_INFO: u32 = 0x00000041;
+pub const ETHTOOL_GLINKSETTINGS: u32 = 0x0000004C;
+pub const ETHTOOL_SLINKSETTINGS: u32 = 0x0000004D;
+pub const ETHTOOL_GFECPARAM: u32 = 0x00000050;
+pub const ETHTOOL_SFECPARAM: u32 = 0x00000051;
+
+pub const ETHTOOL_FEC_NONE: u32 = 1 << 0;
+pub const ETHTOOL_FEC_AUTO: u32 = 1 << 1;
+pub const ETHTOOL_FEC_OFF: u32 = 1 << 2;
+pub const ETHTOOL_FEC_RS: u32 = 1 << 3;
+pub const ETHTOOL_FEC_BASER: u32 = 1 << 4;
+pub const ETHTOOL_FEC_LLRS: u32 = 1 << 5;
+
+pub const EthtoolValue = extern struct {
+    cmd: u32 = 0,
+    data: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolValue) == 8);
+    }
+};
+
+pub const EthtoolPauseParam = extern struct {
+    cmd: u32 = 0,
+    autoneg: u32 = 0,
+    rx_pause: u32 = 0,
+    tx_pause: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolPauseParam) == 16);
+    }
+};
+
+pub const EthtoolFecParam = extern struct {
+    cmd: u32 = 0,
+    active_fec: u32 = 0,
+    fec: u32 = 0,
+    reserved: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolFecParam) == 16);
+    }
+};
+
+pub const EthtoolTsInfo = extern struct {
+    cmd: u32 = 0,
+    so_timestamping: u32 = 0,
+    phc_index: i32 = 0,
+    tx_types: u32 = 0,
+    tx_reserved: [3]u32 = @splat(0),
+    rx_filters: u32 = 0,
+    rx_reserved: [3]u32 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolTsInfo) == 44);
+    }
+};
+
+pub const EthtoolCmd = extern struct {
+    cmd: u32 = 0,
+    supported: u32 = 0,
+    advertising: u32 = 0,
+    speed: u16 = 0,
+    duplex: u8 = 0,
+    port: u8 = 0,
+    phy_address: u8 = 0,
+    transceiver: u8 = 0,
+    autoneg: u8 = 0,
+    mdio_support: u8 = 0,
+    maxtxpkt: u32 = 0,
+    maxrxpkt: u32 = 0,
+    speed_hi: u16 = 0,
+    eth_tp_mdix: u8 = 0,
+    eth_tp_mdix_ctrl: u8 = 0,
+    lp_advertising: u32 = 0,
+    reserved: [2]u32 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolCmd) == 44);
+    }
+};
+
+pub const EthtoolDrvInfo = extern struct {
+    cmd: u32 = 0,
+    driver: [32]u8 = @splat(0),
+    version: [32]u8 = @splat(0),
+    fw_version: [32]u8 = @splat(0),
+    bus_info: [32]u8 = @splat(0),
+    erom_version: [32]u8 = @splat(0),
+    reserved2: [12]u8 = @splat(0),
+    n_priv_flags: u32 = 0,
+    n_stats: u32 = 0,
+    testinfo_len: u32 = 0,
+    eedump_len: u32 = 0,
+    regdump_len: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolDrvInfo) == 196);
+    }
+};
+
+pub const EthtoolLinkSettings = extern struct {
+    cmd: u32 = 0,
+    speed: u32 = 0,
+    duplex: u8 = 0,
+    port: u8 = 0,
+    phy_address: u8 = 0,
+    autoneg: u8 = 0,
+    mdio_support: u8 = 0,
+    eth_tp_mdix: u8 = 0,
+    eth_tp_mdix_ctrl: u8 = 0,
+    link_mode_masks_nwords: i8 = 0,
+    transceiver: u8 = 0,
+    master_slave_cfg: u8 = 0,
+    master_slave_state: u8 = 0,
+    rate_matching: u8 = 0,
+    reserved: [7]u32 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolLinkSettings) == 48);
+        std.debug.assert(@offsetOf(EthtoolLinkSettings, "link_mode_masks_nwords") == 15);
+    }
+};
+
+pub const EthtoolGetFeaturesBlock = extern struct {
+    available: u32 = 0,
+    requested: u32 = 0,
+    active: u32 = 0,
+    never_changed: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolGetFeaturesBlock) == 16);
+    }
+};
+
+pub const EthtoolSetFeaturesBlock = extern struct {
+    valid: u32 = 0,
+    requested: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolSetFeaturesBlock) == 8);
+    }
+};
+
+pub const EthtoolGFeatures = extern struct {
+    cmd: u32 = 0,
+    size: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(EthtoolGFeatures) == 8);
+    }
+};
+
+// Netlink UAPI
+pub const NLMSG_NOOP: u16 = 1;
+pub const NLMSG_ERROR: u16 = 2;
+pub const NLMSG_DONE: u16 = 3;
+pub const NLMSG_OVERRUN: u16 = 4;
+
+pub const NLM_F_REQUEST: u16 = 0x0001;
+pub const NLM_F_MULTI: u16 = 0x0002;
+pub const NLM_F_ACK: u16 = 0x0004;
+pub const NLM_F_ECHO: u16 = 0x0008;
+pub const NLM_F_ROOT: u16 = 0x0100;
+pub const NLM_F_MATCH: u16 = 0x0200;
+pub const NLM_F_ATOMIC: u16 = 0x0400;
+pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
+pub const NLM_F_REPLACE: u16 = 0x0100;
+pub const NLM_F_EXCL: u16 = 0x0200;
+pub const NLM_F_CREATE: u16 = 0x0400;
+
+pub const RTM_NEWLINK: u16 = 16;
+pub const RTM_DELLINK: u16 = 17;
+pub const RTM_GETLINK: u16 = 18;
+pub const RTM_SETLINK: u16 = 19;
+pub const RTM_NEWADDR: u16 = 20;
+pub const RTM_DELADDR: u16 = 21;
+pub const RTM_GETADDR: u16 = 22;
+
+pub const IFLA_UNSPEC: u16 = 0;
+pub const IFLA_ADDRESS: u16 = 1;
+pub const IFLA_BROADCAST: u16 = 2;
+pub const IFLA_IFNAME: u16 = 3;
+pub const IFLA_MTU: u16 = 4;
+pub const IFLA_LINK: u16 = 5;
+pub const IFLA_QDISC: u16 = 6;
+pub const IFLA_STATS: u16 = 7;
+pub const IFLA_MASTER: u16 = 10;
+pub const IFLA_OPERSTATE: u16 = 16;
+pub const IFLA_LINKMODE: u16 = 17;
+pub const IFLA_LINKINFO: u16 = 18;
+pub const IFLA_XDP: u16 = 43;
+
+pub const IFLA_INFO_KIND: u16 = 1;
+pub const IFLA_INFO_DATA: u16 = 2;
+pub const VETH_INFO_PEER: u16 = 1;
+
+pub const IFLA_XDP_FD: u16 = 1;
+pub const IFLA_XDP_ATTACHED: u16 = 2;
+pub const IFLA_XDP_FLAGS: u16 = 3;
+pub const IFLA_XDP_PROG_ID: u16 = 4;
+
+pub const IFA_ADDRESS: u16 = 1;
+pub const IFA_LOCAL: u16 = 2;
+pub const IFA_LABEL: u16 = 3;
+
+pub const SockAddrNl = extern struct {
+    nl_family: u16 = AF_NETLINK,
+    nl_pad: u16 = 0,
+    nl_pid: u32 = 0,
+    nl_groups: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(SockAddrNl) == 12);
+    }
+};
+
+pub const NlMsgHdr = extern struct {
+    nlmsg_len: u32 = 0,
+    nlmsg_type: u16 = 0,
+    nlmsg_flags: u16 = 0,
+    nlmsg_seq: u32 = 0,
+    nlmsg_pid: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(NlMsgHdr) == 16);
+    }
+};
+
+pub const NlMsgErr = extern struct {
+    err: i32 = 0,
+    msg: NlMsgHdr = .{},
+
+    comptime {
+        std.debug.assert(@sizeOf(NlMsgErr) == 20);
+    }
+};
+
+pub const IfInfoMsg = extern struct {
+    ifi_family: u8 = 0,
+    __ifi_pad: u8 = 0,
+    ifi_type: u16 = 0,
+    ifi_index: i32 = 0,
+    ifi_flags: u32 = 0,
+    ifi_change: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(IfInfoMsg) == 16);
+    }
+};
+
+pub const IfAddrMsg = extern struct {
+    ifa_family: u8 = 0,
+    ifa_prefixlen: u8 = 0,
+    ifa_flags: u8 = 0,
+    ifa_scope: u8 = 0,
+    ifa_index: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(IfAddrMsg) == 8);
+    }
+};
+
+pub const NlAttr = extern struct {
+    nla_len: u16 = 0,
+    nla_type: u16 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(NlAttr) == 4);
+    }
+};
+
+pub inline fn nlAlign(len: usize) usize {
+    return (len + 3) & ~@as(usize, 3);
+}
+
+// AF_PACKET, TPACKET_V2/V3 & Frozen Tinux Raw-PHY ABI
+pub const ETH_P_ALL: u16 = 0x0003;
+
+pub const PACKET_ADD_MEMBERSHIP: u32 = 1;
+pub const PACKET_DROP_MEMBERSHIP: u32 = 2;
+pub const PACKET_RX_RING: u32 = 5;
+pub const PACKET_STATISTICS: u32 = 6;
+pub const PACKET_AUXDATA: u32 = 8;
+pub const PACKET_VERSION: u32 = 10;
+pub const PACKET_HDRLEN: u32 = 11;
+pub const PACKET_TX_RING: u32 = 13;
+pub const PACKET_LOSS: u32 = 14;
+pub const PACKET_TIMESTAMP: u32 = 17;
+pub const PACKET_FANOUT: u32 = 18;
+pub const PACKET_TX_HAS_OFF: u32 = 19;
+pub const PACKET_IGNORE_OUTGOING: u32 = 23;
+
+pub const PACKET_MR_MULTICAST: u16 = 0;
+pub const PACKET_MR_PROMISC: u16 = 1;
+pub const PACKET_MR_ALLMULTI: u16 = 2;
+
+pub const PACKET_TINUX_PHY_CAP: u32 = 0x7F00;
+pub const PACKET_TINUX_PHY_MODE: u32 = 0x7F01;
+pub const PACKET_TINUX_LINK_MODE: u32 = 0x7F02;
+pub const SCM_TINUX_PHY_META: i32 = 0x7F10;
+pub const SCM_TINUX_PHY_TX: i32 = 0x7F11;
+
+pub const TPACKET_V1: u32 = 0;
+pub const TPACKET_V2: u32 = 1;
+pub const TPACKET_V3: u32 = 2;
+
+pub const TP_STATUS_KERNEL: u32 = 0;
+pub const TP_STATUS_USER: u32 = 1 << 0;
+pub const TP_STATUS_COPY: u32 = 1 << 1;
+pub const TP_STATUS_LOSING: u32 = 1 << 2;
+pub const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
+pub const TP_STATUS_AVAILABLE: u32 = 0;
+pub const TP_STATUS_SEND_REQUEST: u32 = 1 << 0;
+pub const TP_STATUS_SENDING: u32 = 1 << 1;
+pub const TP_STATUS_WRONG_FORMAT: u32 = 1 << 2;
+pub const TP_STATUS_TS_SOFTWARE: u32 = 1 << 29;
+pub const TP_STATUS_TS_RAW_HARDWARE: u32 = 1 << 31;
+
+pub const TPACKET2_HDRLEN_ALIGNED: usize = 32;
+pub const TPACKET3_HDRLEN_ALIGNED: usize = 48;
+
+pub const SockAddrLl = extern struct {
+    sll_family: u16 = AF_PACKET,
+    sll_protocol: u16 = 0,
+    sll_ifindex: i32 = 0,
+    sll_hatype: u16 = 0,
+    sll_pkttype: u8 = 0,
+    sll_halen: u8 = 0,
+    sll_addr: [8]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(SockAddrLl) == 20);
+        std.debug.assert(@offsetOf(SockAddrLl, "sll_ifindex") == 4);
+        std.debug.assert(@offsetOf(SockAddrLl, "sll_addr") == 12);
+    }
+};
+
+pub const PacketMreq = extern struct {
+    mr_ifindex: i32 = 0,
+    mr_type: u16 = 0,
+    mr_alen: u16 = 0,
+    mr_address: [8]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(PacketMreq) == 16);
+    }
+};
+
+pub const TpacketStats = extern struct {
+    tp_packets: u32 = 0,
+    tp_drops: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(TpacketStats) == 8);
+    }
+};
+
+pub const TpacketAuxdata = extern struct {
+    tp_status: u32 = 0,
+    tp_len: u32 = 0,
+    tp_snaplen: u32 = 0,
+    tp_mac: u16 = 0,
+    tp_net: u16 = 0,
+    tp_vlan_tci: u16 = 0,
+    tp_vlan_tpid: u16 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(TpacketAuxdata) == 20);
+    }
+};
+
+pub const TpacketReq = extern struct {
+    tp_block_size: u32 = 0,
+    tp_block_nr: u32 = 0,
+    tp_frame_size: u32 = 0,
+    tp_frame_nr: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(TpacketReq) == 16);
+    }
+};
+
+pub const TpacketReq3 = extern struct {
+    tp_block_size: u32 = 0,
+    tp_block_nr: u32 = 0,
+    tp_frame_size: u32 = 0,
+    tp_frame_nr: u32 = 0,
+    tp_retire_blk_tov: u32 = 0,
+    tp_sizeof_priv: u32 = 0,
+    tp_feature_req_word: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(TpacketReq3) == 28);
+    }
+};
+
+pub const Tpacket2Hdr = extern struct {
+    tp_status: u32 = 0,
+    tp_len: u32 = 0,
+    tp_snaplen: u32 = 0,
+    tp_mac: u16 = 0,
+    tp_net: u16 = 0,
+    tp_sec: u32 = 0,
+    tp_nsec: u32 = 0,
+    tp_vlan_tci: u16 = 0,
+    tp_vlan_tpid: u16 = 0,
+    tp_padding: [4]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(Tpacket2Hdr) == 32);
+    }
+};
+
+pub const TpacketHdrV1 = extern struct {
+    block_status: u32 = 0,
+    num_pkts: u32 = 0,
+    offset_to_first_pkt: u32 = 0,
+    blk_len: u32 = 0,
+    seq_num: u64 = 0,
+    ts_first_pkt_sec: u32 = 0,
+    ts_first_pkt_nsec: u32 = 0,
+    ts_last_pkt_sec: u32 = 0,
+    ts_last_pkt_nsec: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(TpacketHdrV1) == 40);
+    }
+};
+
+pub const TpacketBlockDesc = extern struct {
+    version: u32 = TPACKET_V3,
+    offset_to_priv: u32 = 0,
+    hdr: TpacketHdrV1 = .{},
+
+    comptime {
+        std.debug.assert(@sizeOf(TpacketBlockDesc) == 48);
+        std.debug.assert(@offsetOf(TpacketBlockDesc, "hdr") == 8);
+    }
+};
+
+pub const TpacketHdrVariant1 = extern struct {
+    tp_rxhash: u32 = 0,
+    tp_vlan_tci: u32 = 0,
+    tp_vlan_tpid: u16 = 0,
+    tp_padding: u16 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(TpacketHdrVariant1) == 12);
+    }
+};
+
+pub const Tpacket3Hdr = extern struct {
+    tp_next_offset: u32 = 0,
+    tp_sec: u32 = 0,
+    tp_nsec: u32 = 0,
+    tp_snaplen: u32 = 0,
+    tp_len: u32 = 0,
+    tp_status: u32 = 0,
+    tp_mac: u16 = 0,
+    tp_net: u16 = 0,
+    hv1: TpacketHdrVariant1 = .{},
+    tp_padding: [8]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(Tpacket3Hdr) == 48);
+        std.debug.assert(@offsetOf(Tpacket3Hdr, "tp_status") == 20);
+        std.debug.assert(@offsetOf(Tpacket3Hdr, "hv1") == 28);
+    }
+};
+
+pub const TinuxLinkModeReq = extern struct {
+    ifindex: u32 = 0,
+    mode: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(TinuxLinkModeReq) == 8);
+    }
+};
+
+// AF_XDP & SYS_BPF UAPI
+pub const XDP_MMAP_OFFSETS: u32 = 1;
+pub const XDP_RX_RING: u32 = 2;
+pub const XDP_TX_RING: u32 = 3;
+pub const XDP_UMEM_REG: u32 = 4;
+pub const XDP_UMEM_FILL_RING: u32 = 5;
+pub const XDP_UMEM_COMPLETION_RING: u32 = 6;
+pub const XDP_STATISTICS: u32 = 7;
+pub const XDP_OPTIONS: u32 = 8;
+pub const XDP_TINUX_ATTACH_NATIVE: u32 = 0x7F20;
+
+pub const XDP_OPTIONS_ZEROCOPY: u32 = 1 << 0;
+pub const XDP_SHARED_UMEM: u16 = 1 << 0;
+pub const XDP_COPY: u16 = 1 << 1;
+pub const XDP_ZEROCOPY: u16 = 1 << 2;
+pub const XDP_USE_NEED_WAKEUP: u16 = 1 << 3;
+
+pub const XDP_RING_NEED_WAKEUP: u32 = 1 << 0;
+
+pub const XDP_PGOFF_RX_RING: u64 = 0x0000_0000;
+pub const XDP_PGOFF_TX_RING: u64 = 0x8000_0000;
+pub const XDP_UMEM_PGOFF_FILL_RING: u64 = 0x1_0000_0000;
+pub const XDP_UMEM_PGOFF_COMPLETION_RING: u64 = 0x1_8000_0000;
+
+pub const SockaddrXdp = extern struct {
+    sxdp_family: u16 = AF_XDP,
+    sxdp_flags: u16 = 0,
+    sxdp_ifindex: u32 = 0,
+    sxdp_queue_id: u32 = 0,
+    sxdp_shared_umem_fd: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(SockaddrXdp) == 16);
+    }
+};
+
+pub const XdpUmemReg = extern struct {
+    addr: u64 = 0,
+    len: u64 = 0,
+    chunk_size: u32 = 0,
+    headroom: u32 = 0,
+    flags: u32 = 0,
+    tx_metadata_len: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(XdpUmemReg) == 32);
+    }
+};
+
+pub const XdpRingOffset = extern struct {
+    producer: u64 = 0,
+    consumer: u64 = 0,
+    desc: u64 = 0,
+    flags: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(XdpRingOffset) == 32);
+    }
+};
+
+pub const XdpMmapOffsets = extern struct {
+    rx: XdpRingOffset = .{},
+    tx: XdpRingOffset = .{},
+    fr: XdpRingOffset = .{},
+    cr: XdpRingOffset = .{},
+
+    comptime {
+        std.debug.assert(@sizeOf(XdpMmapOffsets) == 128);
+    }
+};
+
+pub const XdpDesc = extern struct {
+    addr: u64 = 0,
+    len: u32 = 0,
+    options: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(XdpDesc) == 16);
+    }
+};
+
+pub const XdpStatistics = extern struct {
+    rx_dropped: u64 = 0,
+    rx_invalid_descs: u64 = 0,
+    tx_invalid_descs: u64 = 0,
+    rx_ring_full: u64 = 0,
+    rx_fill_ring_empty_descs: u64 = 0,
+    tx_ring_empty_descs: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(XdpStatistics) == 48);
+    }
+};
+
+pub const BPF_MAP_CREATE: u32 = 0;
+pub const BPF_MAP_LOOKUP_ELEM: u32 = 1;
+pub const BPF_MAP_UPDATE_ELEM: u32 = 2;
+pub const BPF_MAP_DELETE_ELEM: u32 = 3;
+pub const BPF_MAP_GET_NEXT_KEY: u32 = 4;
+pub const BPF_PROG_LOAD: u32 = 5;
+pub const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
+pub const BPF_LINK_CREATE: u32 = 28;
+
+pub const BPF_MAP_TYPE_HASH: u32 = 1;
+pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
+pub const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+pub const BPF_MAP_TYPE_XSKMAP: u32 = 17;
+
+pub const BPF_PROG_TYPE_XDP: u32 = 6;
+
+pub const XDP_ABORTED: u32 = 0;
+pub const XDP_DROP: u32 = 1;
+pub const XDP_PASS: u32 = 2;
+pub const XDP_TX: u32 = 3;
+pub const XDP_REDIRECT: u32 = 4;
+
+pub const BpfAttrMapCreate = extern struct {
+    map_type: u32 = 0,
+    key_size: u32 = 0,
+    value_size: u32 = 0,
+    max_entries: u32 = 0,
+    map_flags: u32 = 0,
+    inner_map_fd: u32 = 0,
+    numa_node: u32 = 0,
+    map_name: [16]u8 = @splat(0),
+    map_ifindex: u32 = 0,
+    btf_fd: u32 = 0,
+    btf_key_type_id: u32 = 0,
+    btf_value_type_id: u32 = 0,
+    btf_vmlinux_value_type_id: u32 = 0,
+    map_extra: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(BpfAttrMapCreate) == 72);
+    }
+};
+
+pub const BpfAttrMapElem = extern struct {
+    map_fd: u32 = 0,
+    _pad0: u32 = 0,
+    key: u64 = 0,
+    value_or_next_key: u64 = 0,
+    flags: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(BpfAttrMapElem) == 32);
+    }
+};
+
+pub const BpfAttrProgLoad = extern struct {
+    prog_type: u32 = 0,
+    insn_cnt: u32 = 0,
+    insns: u64 = 0,
+    license: u64 = 0,
+    log_level: u32 = 0,
+    log_size: u32 = 0,
+    log_buf: u64 = 0,
+    kern_version: u32 = 0,
+    prog_flags: u32 = 0,
+    prog_name: [16]u8 = @splat(0),
+    prog_ifindex: u32 = 0,
+    expected_attach_type: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(BpfAttrProgLoad) == 72);
+    }
+};
+
+pub const BpfAttrGetInfo = extern struct {
+    bpf_fd: u32 = 0,
+    info_len: u32 = 0,
+    info: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(BpfAttrGetInfo) == 16);
+    }
+};
+
+pub const BpfAttrLinkCreate = extern struct {
+    prog_fd: u32 = 0,
+    target_fd: u32 = 0, // or target_ifindex
+    attach_type: u32 = 0,
+    flags: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(BpfAttrLinkCreate) == 16);
+    }
+};
+
+pub const BpfProgInfo = extern struct {
+    type: u32 = BPF_PROG_TYPE_XDP,
+    id: u32 = 0,
+    tag: [8]u8 = @splat(0),
+    jited_prog_len: u32 = 0,
+    xlated_prog_len: u32 = 0,
+    jited_prog_insns: u64 = 0,
+    xlated_prog_insns: u64 = 0,
+    load_time: u64 = 0,
+    created_by_uid: u32 = 0,
+    nr_map_ids: u32 = 0,
+    map_ids: u64 = 0,
+    name: [16]u8 = @splat(0),
 };

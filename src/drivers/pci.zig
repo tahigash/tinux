@@ -168,7 +168,14 @@ pub fn readBar(bus: u8, slot: u8, func: u8, bar_idx: u8) PciBar {
     };
 }
 
-pub fn findMatchingDeviceAndEnableDma(target_vendor: u16, target_devices: []const u16) ?PciDeviceInfo {
+pub fn findAllMatchingDevicesAndEnableDma(
+    target_vendor: u16,
+    target_devices: []const u16,
+    out: []PciDeviceInfo,
+) usize {
+    var count: usize = 0;
+    if (out.len == 0) return 0;
+
     for (0..32) |slot| {
         for (0..8) |func| {
             const id_reg = readConfig32(0, @intCast(slot), @intCast(func), 0x00);
@@ -196,7 +203,7 @@ pub fn findMatchingDeviceAndEnableDma(target_vendor: u16, target_devices: []cons
                 const intr = readConfig32(0, @intCast(slot), @intCast(func), 0x3C);
                 const irq_line: u8 = @truncate(intr);
 
-                return PciDeviceInfo{
+                out[count] = PciDeviceInfo{
                     .bus = 0,
                     .slot = @intCast(slot),
                     .func = @intCast(func),
@@ -205,6 +212,8 @@ pub fn findMatchingDeviceAndEnableDma(target_vendor: u16, target_devices: []cons
                     .io_base = io_base,
                     .irq_line = irq_line,
                 };
+                count += 1;
+                if (count >= out.len) return count;
             }
 
             if (func == 0) {
@@ -212,6 +221,14 @@ pub fn findMatchingDeviceAndEnableDma(target_vendor: u16, target_devices: []cons
                 if ((hdr_type & 0x80) == 0) break;
             }
         }
+    }
+    return count;
+}
+
+pub fn findMatchingDeviceAndEnableDma(target_vendor: u16, target_devices: []const u16) ?PciDeviceInfo {
+    var single: [1]PciDeviceInfo = undefined;
+    if (findAllMatchingDevicesAndEnableDma(target_vendor, target_devices, &single) > 0) {
+        return single[0];
     }
     return null;
 }

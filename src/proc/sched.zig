@@ -289,6 +289,9 @@ pub fn migrateReadyTask(task_idx: usize, new_mask: u64) void {
 
 fn dispatchLeave(cpu_id: usize, req: LeaveRequest) noreturn {
     hal.irq.disable();
+    if (req.kind != .exit_zombie and req.kind != .exit_dead_thread) {
+        task.saveTaskFpuState(req.prev_idx);
+    }
     leave_requests[cpu_id] = req;
     syscall_arch.switchToSchedStack(getSchedStackTop(cpu_id), &schedContinueOnStack, cpu_id);
 }

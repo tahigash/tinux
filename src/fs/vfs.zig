@@ -4,12 +4,13 @@ const heap = @import("../mm/heap.zig");
 const spinlock = @import("../sync/spinlock.zig");
 const linux_uapi = @import("../uapi/linux.zig");
 pub const ops = @import("ops.zig");
+const clock = @import("../drivers/clock.zig");
 
 var vfs_lock: spinlock.IrqSpinLock = .init(.vfs);
 
-pub const MAX_OPEN_FILES: usize = 64;
+pub const MAX_OPEN_FILES: usize = 128;
 pub const MAX_PATH_LEN: usize = 128;
-pub const MAX_FILE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB dynamic ceiling
+pub const MAX_FILE_SIZE: usize = 64 * 1024 * 1024; // 64 MiB dynamic ceiling
 pub const INITIAL_RW_CAP: usize = 4096;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -99,6 +100,7 @@ pub const VfsNode = struct {
     static_data: []const u8 = "",
     rw_data: std.ArrayListUnmanaged(u8) = .empty,
     size: usize = 0,
+    file_ops: ?*const ops.FileOps = null,
 
     pub fn name(self: *const VfsNode) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -118,6 +120,7 @@ pub const VfsNode = struct {
         self.mode = 0;
         self.static_data = "";
         self.size = 0;
+        self.file_ops = null;
         self.name_len = 0;
         @memset(&self.name_buf, 0);
     }
@@ -270,6 +273,7 @@ pub const VfsTable = struct {
         _ = self.registerNodeInternal("dev/zero", S_IFCHR | 0o666, "");
         _ = self.registerNodeInternal("dev/urandom", S_IFCHR | 0o666, "");
         _ = self.registerNodeInternal("dev/random", S_IFCHR | 0o666, "");
+        _ = self.registerCharDevInternal("dev/ptp0", S_IFCHR | 0o666, &clock.PTP_OPS);
         _ = self.registerNodeInternal("dev/vda", S_IFBLK | 0o660, "");
         _ = self.registerNodeInternal("sys", S_IFDIR | 0o755, "");
 
@@ -317,6 +321,7 @@ pub const VfsTable = struct {
             node.rw_data = .empty;
             node.static_data = data;
             node.size = data.len;
+            node.file_ops = null;
             return existing;
         }
 
@@ -330,6 +335,13 @@ pub const VfsTable = struct {
         n.static_data = data;
         n.size = data.len;
         n.rw_data = .empty;
+        n.file_ops = null;
+        return idx;
+    }
+
+    fn registerCharDevInternal(self: *VfsTable, norm_path: []const u8, mode: u32, fops: *const ops.FileOps) usize {
+        const idx = self.registerNodeInternal(norm_path, (mode & ~S_IFMT) | S_IFCHR, "");
+        self.nodes.items[idx].file_ops = fops;
         return idx;
     }
 
@@ -348,6 +360,11 @@ pub const VfsTable = struct {
     pub fn registerNode(self: *VfsTable, norm_path: []const u8, mode: u32, data: []const u8) usize {
         self.ensureParentDirs(norm_path);
         return self.registerNodeInternal(norm_path, mode, data);
+    }
+
+    pub fn registerCharDev(self: *VfsTable, norm_path: []const u8, mode: u32, fops: *const ops.FileOps) usize {
+        self.ensureParentDirs(norm_path);
+        return self.registerCharDevInternal(norm_path, mode, fops);
     }
 
     pub fn createNode(self: *VfsTable, norm_path: []const u8, mode: u32) Errno!usize {
@@ -734,6 +751,7 @@ pub const VfsTable = struct {
             if ((node.mode & S_IFMT) == S_IFCHR) {
                 if (std.mem.eql(u8, node.name(), "dev/null")) break :blk (1 << 8) | 3;
                 if (std.mem.eql(u8, node.name(), "dev/zero")) break :blk (1 << 8) | 5;
+                if (std.mem.eql(u8, node.name(), "dev/ptp0")) break :blk (249 << 8) | 0;
                 break :blk 5;
             }
             break :blk 0;
@@ -879,6 +897,12 @@ pub fn registerNode(norm_path: []const u8, mode: u32, data: []const u8) usize {
     return tablePtr().registerNode(norm_path, mode, data);
 }
 
+pub fn registerCharDev(norm_path: []const u8, mode: u32, fops: *const ops.FileOps) usize {
+    const guard = vfs_lock.acquire();
+    defer guard.release();
+    return tablePtr().registerCharDev(norm_path, mode, fops);
+}
+
 pub fn createNode(norm_path: []const u8, mode: u32) Errno!usize {
     const guard = vfs_lock.acquire();
     defer guard.release();
@@ -991,7 +1015,15 @@ pub fn readDirEntries64(dir_node_idx: usize, cursor_inout: *usize, user_buf: []u
     return tablePtr().readDirEntries64(dir_node_idx, cursor_inout, user_buf);
 }
 
-pub fn initTaskFdTable(fd_table: *[MAX_OPEN_FILES]FdEntry) void {
+fn unwrapFdTableMut(fd_table_arg: anytype) *[MAX_OPEN_FILES]FdEntry {
+    const T = @TypeOf(fd_table_arg);
+    if (T == *[MAX_OPEN_FILES]FdEntry) return fd_table_arg;
+    if (T == *const *[MAX_OPEN_FILES]FdEntry or T == **[MAX_OPEN_FILES]FdEntry) return fd_table_arg.*;
+    @compileError("expected *[MAX_OPEN_FILES]FdEntry or **[MAX_OPEN_FILES]FdEntry, got " ++ @typeName(T));
+}
+
+pub fn initTaskFdTable(fd_table_arg: anytype) void {
+    const fd_table = unwrapFdTableMut(fd_table_arg);
     for (fd_table) |*e| {
         e.* = .{};
     }
@@ -1000,10 +1032,18 @@ pub fn initTaskFdTable(fd_table: *[MAX_OPEN_FILES]FdEntry) void {
     fd_table[2] = .{ .kind = .CONSOLE_ERR, .flags = O_WRONLY };
 }
 
-pub fn allocFd(fd_table: *[MAX_OPEN_FILES]FdEntry, min_fd: usize) ?usize {
+pub fn allocFd(fd_table_arg: anytype, min_fd: usize) ?usize {
+    const fd_table = unwrapFdTableMut(fd_table_arg);
+    if (min_fd >= MAX_OPEN_FILES) return null;
     for (min_fd..MAX_OPEN_FILES) |i| {
-        if (fd_table[i].kind == .UNUSED) {
-            return i;
+        const kind_ptr = @as(*const u8, @ptrCast(&fd_table[i].kind));
+        if (@atomicLoad(u8, kind_ptr, .acquire) == @intFromEnum(FdKind.UNUSED)) {
+            if (@cmpxchgStrong(usize, &fd_table[i].node_idx, 0, 1, .acq_rel, .acquire) == null) {
+                if (@atomicLoad(u8, kind_ptr, .acquire) == @intFromEnum(FdKind.UNUSED)) {
+                    return i;
+                }
+                @atomicStore(usize, &fd_table[i].node_idx, 0, .release);
+            }
         }
     }
     return null;
@@ -1091,8 +1131,21 @@ pub const TARFS_VFS_OPS: ops.VfsOps = .{
 
 // --- Pure FileOps Implementations (Host-Testable Layer 2) ---
 
-fn regFileRead(fd_ctx: *anyopaque, dst: []u8, _: bool) ops.IoStatus {
+fn nodeCustomOps(node_idx: usize) ?*const ops.FileOps {
+    const guard = vfs_lock.acquire();
+    defer guard.release();
+    const tbl = tablePtr();
+    if (node_idx >= tbl.nodeCount()) return null;
+    const node = &tbl.nodes.items[node_idx];
+    if (!node.in_use) return null;
+    return node.file_ops;
+}
+
+fn regFileRead(fd_ctx: *anyopaque, dst: []u8, allow_block: bool) ops.IoStatus {
     const entry = @as(*FdEntry, @ptrCast(@alignCast(fd_ctx)));
+    if (nodeCustomOps(entry.node_idx)) |fops| {
+        return fops.read(fd_ctx, dst, allow_block);
+    }
     const guard = vfs_lock.acquire();
     defer guard.release();
     const tbl = tablePtr();
@@ -1109,8 +1162,11 @@ fn regFileRead(fd_ctx: *anyopaque, dst: []u8, _: bool) ops.IoStatus {
     return .{ .bytes = to_read };
 }
 
-fn regFileWrite(fd_ctx: *anyopaque, src: []const u8, _: bool) ops.IoStatus {
+fn regFileWrite(fd_ctx: *anyopaque, src: []const u8, allow_block: bool) ops.IoStatus {
     const entry = @as(*FdEntry, @ptrCast(@alignCast(fd_ctx)));
+    if (nodeCustomOps(entry.node_idx)) |fops| {
+        return fops.write(fd_ctx, src, allow_block);
+    }
     const guard = vfs_lock.acquire();
     defer guard.release();
     const tbl = tablePtr();
@@ -1125,6 +1181,9 @@ fn regFileWrite(fd_ctx: *anyopaque, src: []const u8, _: bool) ops.IoStatus {
 
 fn regFilePread(fd_ctx: *const anyopaque, dst: []u8, offset: usize) ops.IoStatus {
     const entry = @as(*const FdEntry, @ptrCast(@alignCast(fd_ctx)));
+    if (nodeCustomOps(entry.node_idx)) |fops| {
+        return fops.pread(fd_ctx, dst, offset);
+    }
     const guard = vfs_lock.acquire();
     defer guard.release();
     const tbl = tablePtr();
@@ -1142,6 +1201,9 @@ fn regFilePread(fd_ctx: *const anyopaque, dst: []u8, offset: usize) ops.IoStatus
 
 fn regFileLseek(fd_ctx: *anyopaque, offset: i64, whence: u32) Errno!usize {
     const entry = @as(*FdEntry, @ptrCast(@alignCast(fd_ctx)));
+    if (nodeCustomOps(entry.node_idx)) |fops| {
+        return fops.lseek(fd_ctx, offset, whence);
+    }
     const guard = vfs_lock.acquire();
     defer guard.release();
     const tbl = tablePtr();
@@ -1163,6 +1225,9 @@ fn regFileLseek(fd_ctx: *anyopaque, offset: i64, whence: u32) Errno!usize {
 
 fn regFileStat(fd_ctx: *const anyopaque, out: *LinuxStat) Errno!void {
     const entry = @as(*const FdEntry, @ptrCast(@alignCast(fd_ctx)));
+    if (nodeCustomOps(entry.node_idx)) |fops| {
+        return fops.stat(fd_ctx, out);
+    }
     const guard = vfs_lock.acquire();
     defer guard.release();
     const tbl = tablePtr();
@@ -1173,6 +1238,14 @@ fn regFileStat(fd_ctx: *const anyopaque, out: *LinuxStat) Errno!void {
 fn regFileGetdents(fd_ctx: *anyopaque, out: []u8) Errno!usize {
     const entry = @as(*FdEntry, @ptrCast(@alignCast(fd_ctx)));
     return readDirEntries64(entry.node_idx, &entry.offset, out);
+}
+
+fn regFileIoctl(fd_ctx: *anyopaque, req: usize, arg: usize) Errno!usize {
+    const entry = @as(*FdEntry, @ptrCast(@alignCast(fd_ctx)));
+    if (nodeCustomOps(entry.node_idx)) |fops| {
+        return fops.ioctl(fd_ctx, req, arg);
+    }
+    return Errno.ENOTTY;
 }
 
 fn unsupportedIoctl(_: *anyopaque, _: usize, _: usize) Errno!usize {
@@ -1196,7 +1269,7 @@ pub const REG_FILE_OPS: ops.FileOps = .{
     .lseek = regFileLseek,
     .stat = regFileStat,
     .getdents = regFileGetdents,
-    .ioctl = unsupportedIoctl,
+    .ioctl = regFileIoctl,
     .retain = noopRetain,
     .close = noopClose,
 };
