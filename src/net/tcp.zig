@@ -3,16 +3,34 @@
 // Layer 2 RFC 9293 / RFC 6298 / RFC 5681 TCP/IPv4 state machine & kernel adapter.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const spinlock = @import("../sync/spinlock.zig");
 const task = @import("../proc/task.zig");
+const heap = @import("../mm/heap.zig");
 
 pub const IPPROTO_TCP: u8 = 6;
 pub const DEFAULT_MSS: u16 = 1460;
-pub const MAX_TCP_CONNS: usize = 16;
+pub const MAX_TCP_CONNS: usize = 64;
 pub const TCP_TX_BUF_SIZE: usize = 16384;
 pub const TCP_RX_BUF_SIZE: usize = 16384;
-pub const ACCEPT_QUEUE_LEN: usize = 8;
+pub const ACCEPT_QUEUE_LEN: usize = 32;
 pub const MAX_PENDING_RSTS: usize = 4;
+
+fn allocBuf(len: usize) ?[]u8 {
+    if (comptime builtin.os.tag == .freestanding) {
+        return heap.allocator().alloc(u8, len) catch null;
+    } else {
+        return std.heap.page_allocator.alloc(u8, len) catch null;
+    }
+}
+
+fn freeBuf(buf: []u8) void {
+    if (comptime builtin.os.tag == .freestanding) {
+        heap.allocator().free(buf);
+    } else {
+        std.heap.page_allocator.free(buf);
+    }
+}
 
 pub const INITIAL_RTO_TICKS: u64 = 20; // 200ms at 100Hz
 pub const MIN_RTO_TICKS: u64 = 10; // 100ms
@@ -227,12 +245,12 @@ pub const TcpConn = struct {
     irs: u32 = 0,
     rcv_nxt: u32 = 0,
 
-    tx_buf: [TCP_TX_BUF_SIZE]u8 = undefined,
+    tx_buf: ?[]u8 = null,
     tx_head: usize = 0,
     tx_len: usize = 0,
     tx_sent_len: usize = 0,
 
-    rx_buf: [TCP_RX_BUF_SIZE]u8 = undefined,
+    rx_buf: ?[]u8 = null,
     rx_head: usize = 0,
     rx_len: usize = 0,
 
@@ -278,56 +296,80 @@ pub const TcpConn = struct {
     accept_tail: usize = 0,
     accept_count: usize = 0,
 
+    fn ensureTxBuf(self: *TcpConn) ?[]u8 {
+        if (self.tx_buf) |tb| return tb;
+        self.tx_buf = allocBuf(TCP_TX_BUF_SIZE);
+        return self.tx_buf;
+    }
+
+    fn ensureRxBuf(self: *TcpConn) ?[]u8 {
+        if (self.rx_buf) |rb| return rb;
+        self.rx_buf = allocBuf(TCP_RX_BUF_SIZE);
+        return self.rx_buf;
+    }
+
+    fn releaseBuffers(self: *TcpConn) void {
+        if (self.tx_buf) |tb| {
+            freeBuf(tb);
+            self.tx_buf = null;
+        }
+        if (self.rx_buf) |rb| {
+            freeBuf(rb);
+            self.rx_buf = null;
+        }
+    }
+
     pub fn rxAvailable(self: *const TcpConn) u16 {
         const free = TCP_RX_BUF_SIZE - self.rx_len;
         return @intCast(@min(free, 65535));
     }
 
     fn writeRx(self: *TcpConn, data: []const u8) usize {
+        const rb = self.ensureRxBuf() orelse return 0;
         const avail = TCP_RX_BUF_SIZE - self.rx_len;
         const n = @min(data.len, avail);
         var i: usize = 0;
         while (i < n) : (i += 1) {
             const idx = (self.rx_head + self.rx_len + i) % TCP_RX_BUF_SIZE;
-            self.rx_buf[idx] = data[i];
+            rb[idx] = data[i];
         }
         self.rx_len += n;
         return n;
     }
 
     fn copyTxSlice(self: *const TcpConn, offset: usize, dst: []u8) void {
+        const tb = self.tx_buf orelse return;
         var i: usize = 0;
         while (i < dst.len) : (i += 1) {
             const idx = (self.tx_head + offset + i) % TCP_TX_BUF_SIZE;
-            dst[i] = self.tx_buf[idx];
+            dst[i] = tb[idx];
         }
     }
 };
 
 pub const TcpStack = struct {
+    magic: u32 = 0,
     conns: [MAX_TCP_CONNS]TcpConn = @splat(.{}),
     pending_rsts: [MAX_PENDING_RSTS]PendingRst = @splat(.{}),
     isn_counter: u32 = 0x1020_3040,
     stats: TcpStats = .{},
 
+    const INIT_MAGIC: u32 = 0x5443_5053;
+
     pub fn init(self: *TcpStack, isn_seed: u32) void {
+        const was_init = (self.magic == INIT_MAGIC);
         for (&self.conns) |*c| {
-            c.in_use = false;
-            c.state = .CLOSED;
-            c.owner_sock_idx = null;
-            c.tx_head = 0;
-            c.tx_len = 0;
-            c.tx_sent_len = 0;
-            c.rx_head = 0;
-            c.rx_len = 0;
-            c.drop_next_tx_data = 0;
-            c.accept_count = 0;
+            if (was_init) {
+                c.releaseBuffers();
+            }
+            c.* = .{};
         }
         for (&self.pending_rsts) |*r| {
             r.* = .{};
         }
         self.isn_counter = if (isn_seed != 0) isn_seed else 0x1020_3040;
         self.stats = .{};
+        self.magic = INIT_MAGIC;
     }
 
     fn allocConn(self: *TcpStack) ?usize {
@@ -348,6 +390,7 @@ pub const TcpStack = struct {
     }
 
     fn resetSlot(_: *TcpStack, c: *TcpConn) void {
+        c.releaseBuffers();
         c.in_use = true;
         c.state = .CLOSED;
         c.owner_sock_idx = null;
@@ -460,12 +503,13 @@ pub const TcpStack = struct {
         if (c.state != .ESTABLISHED and c.state != .CLOSE_WAIT) return 0;
         if (c.need_fin or c.fin_sent) return 0;
 
+        const tb = c.ensureTxBuf() orelse return 0;
         const avail = TCP_TX_BUF_SIZE - c.tx_len;
         const n = @min(data.len, avail);
         var i: usize = 0;
         while (i < n) : (i += 1) {
             const idx = (c.tx_head + c.tx_len + i) % TCP_TX_BUF_SIZE;
-            c.tx_buf[idx] = data[i];
+            tb[idx] = data[i];
         }
         c.tx_len += n;
         return n;
@@ -477,12 +521,13 @@ pub const TcpStack = struct {
         }
         var c = &self.conns[conn_idx];
         if (c.rx_len > 0) {
+            const rb = c.rx_buf orelse return .{ .would_block = {} };
             const prev_avail = TCP_RX_BUF_SIZE - c.rx_len;
             const n = @min(dst.len, c.rx_len);
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const idx = (c.rx_head + i) % TCP_RX_BUF_SIZE;
-                dst[i] = c.rx_buf[idx];
+                dst[i] = rb[idx];
             }
             c.rx_head = (c.rx_head + n) % TCP_RX_BUF_SIZE;
             c.rx_len -= n;
@@ -507,9 +552,13 @@ pub const TcpStack = struct {
         if (conn_idx >= MAX_TCP_CONNS or !self.conns[conn_idx].in_use) return;
         var c = &self.conns[conn_idx];
         switch (c.state) {
-            .CLOSED => c.in_use = false,
+            .CLOSED => {
+                c.releaseBuffers();
+                c.in_use = false;
+            },
             .LISTEN, .SYN_SENT => {
                 c.state = .CLOSED;
+                c.releaseBuffers();
                 c.in_use = false;
             },
             .SYN_RECEIVED, .ESTABLISHED => {
@@ -866,7 +915,10 @@ pub const TcpStack = struct {
                     c.time_wait_deadline = now_ticks + TIME_WAIT_TICKS;
                 } else if (c.state == .LAST_ACK and c.fin_acked) {
                     c.state = .CLOSED;
-                    c.in_use = false;
+                    if (c.owner_sock_idx == null) {
+                        c.releaseBuffers();
+                        c.in_use = false;
+                    }
                     ev.closed_or_reset = true;
                     return ev;
                 }
@@ -947,7 +999,10 @@ pub const TcpStack = struct {
             if (!c.in_use) continue;
             if (c.state == .TIME_WAIT and now_ticks >= c.time_wait_deadline) {
                 c.state = .CLOSED;
-                c.in_use = false;
+                if (c.owner_sock_idx == null) {
+                    c.releaseBuffers();
+                    c.in_use = false;
+                }
                 continue;
             }
             if (c.retrans_active and now_ticks >= c.retrans_deadline) {
@@ -1468,4 +1523,64 @@ pub fn kernelFormatProcTcp(out: []u8, start_sl: usize) []const u8 {
         }
     }
     return out[0..pos];
+}
+
+test "TcpStack keeps slot reserved across LAST_ACK and TIME_WAIT while socket still owns conn" {
+    var stack: TcpStack = .{};
+    stack.init(0x1122_3344);
+
+    const idx = stack.allocConn().?;
+    var c = &stack.conns[idx];
+    c.owner_sock_idx = 7;
+    c.local_ip = .{ 10, 0, 3, 20 };
+    c.local_port = 8080;
+    c.remote_ip = .{ 10, 0, 3, 2 };
+    c.remote_port = 41000;
+    c.state = .CLOSE_WAIT;
+    c.snd_una = 100;
+    c.snd_nxt = 100;
+    c.high_seq_sent = 100;
+    c.rcv_nxt = 500;
+
+    // Simulate shutdown(SHUT_WR) -> LAST_ACK, FIN emitted -> fin_seq=100, snd_nxt=101
+    stack.close(idx, 10);
+    try std.testing.expectEqual(TcpState.LAST_ACK, c.state);
+    var out: TcpOutSegment = undefined;
+    try std.testing.expect(stack.pollTransmit(10, &out));
+    try std.testing.expect(c.fin_sent);
+
+    // Peer ACKs our FIN (ack_num = 101): state becomes CLOSED, but in_use stays true while owned!
+    var ack_pkt: [20]u8 = @splat(0);
+    std.mem.writeInt(u16, ack_pkt[0..2], 41000, .big);
+    std.mem.writeInt(u16, ack_pkt[2..4], 8080, .big);
+    std.mem.writeInt(u32, ack_pkt[4..8], 500, .big);
+    std.mem.writeInt(u32, ack_pkt[8..12], 101, .big);
+    ack_pkt[12] = 0x50;
+    ack_pkt[13] = TCP_FLAG_ACK;
+    std.mem.writeInt(u16, ack_pkt[14..16], 32768, .big);
+    @as(*align(1) u16, @ptrCast(&ack_pkt[16])).* = tcpChecksum(.{ 10, 0, 3, 2 }, .{ 10, 0, 3, 20 }, &ack_pkt);
+    _ = stack.onSegment(.{ 10, 0, 3, 2 }, .{ 10, 0, 3, 20 }, &ack_pkt, 11);
+
+    try std.testing.expectEqual(TcpState.CLOSED, c.state);
+    try std.testing.expect(c.in_use);
+    // allocConn must NOT reuse `idx` while owner_sock_idx != null
+    const idx2 = stack.allocConn().?;
+    try std.testing.expect(idx2 != idx);
+
+    // Once socket closes, slot is freed
+    c.owner_sock_idx = null;
+    stack.close(idx, 12);
+    try std.testing.expect(!c.in_use);
+
+    // Also test TIME_WAIT expiry while socket still owns conn
+    var c2 = &stack.conns[idx2];
+    c2.owner_sock_idx = 8;
+    c2.state = .TIME_WAIT;
+    c2.time_wait_deadline = 20;
+    _ = stack.onTimerTick(20);
+    try std.testing.expectEqual(TcpState.CLOSED, c2.state);
+    try std.testing.expect(c2.in_use);
+    c2.owner_sock_idx = null;
+    stack.close(idx2, 21);
+    try std.testing.expect(!c2.in_use);
 }

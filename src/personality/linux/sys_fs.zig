@@ -29,6 +29,10 @@ const epoll = @import("../../fs/epoll.zig");
 const socket = @import("../../net/socket.zig");
 const netstack = @import("../../net/netstack.zig");
 const tcp = @import("../../net/tcp.zig");
+const netdev = @import("../../net/netdev.zig");
+const phy = @import("../../net/phy.zig");
+const ethtool = @import("../../net/ethtool.zig");
+const netlink = @import("../../net/netlink.zig");
 const task = @import("../../proc/task.zig");
 const signal = @import("../../proc/signal.zig");
 const sec_domain = @import("../../security/domain.zig");
@@ -207,12 +211,31 @@ fn socketReadFn(fd_ctx: *anyopaque, dst: []u8, allow_block: bool) ops.IoStatus {
         if (socket.sockets[s_idx].state == .CONNECTING) return .{ .would_block = .sock_read };
     }
     if (socket.sockets[s_idx].shut_rd) return .eof;
+    if (socket.sockets[s_idx].domain == socket.AF_NETLINK) {
+        if (socket.sockets[s_idx].netlink_idx) |nl_idx| {
+            const n = netlink.recv(nl_idx, dst, false) orelse {
+                epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                return .{ .would_block = .sock_read };
+            };
+            return .{ .bytes = n };
+        }
+        return .{ .err = errno_mod.Errno.EBADF };
+    }
     if (socket.sockets[s_idx].tcp_conn_idx) |conn_idx| {
         return switch (tcp.kernelRecv(conn_idx, dst)) {
-            .bytes => |n| .{ .bytes = n },
+            .bytes => |n| blk: {
+                const st = tcp.kernelConnStatus(conn_idx);
+                if (st.rx_len == 0 and !st.peer_fin and st.state != .CLOSED) {
+                    epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                }
+                break :blk .{ .bytes = n };
+            },
             .eof => .eof,
             .reset => .{ .err = errno_mod.Errno.ECONNRESET },
-            .would_block => .{ .would_block = .sock_read },
+            .would_block => blk: {
+                epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+                break :blk .{ .would_block = .sock_read };
+            },
         };
     }
     if (allow_block and socket.sockets[s_idx].sock_type == socket.SOCK_DGRAM and socket.sockets[s_idx].proto != 1) {
@@ -230,7 +253,10 @@ fn socketReadFn(fd_ctx: *anyopaque, dst: []u8, allow_block: bool) ops.IoStatus {
             break :blk .{ .bytes = n };
         },
         .eof => .eof,
-        .would_block => .{ .would_block = .sock_read },
+        .would_block => blk: {
+            epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLIN);
+            break :blk .{ .would_block = .sock_read };
+        },
     };
 }
 
@@ -268,8 +294,15 @@ fn socketWriteFn(fd_ctx: *anyopaque, src: []const u8, _: bool) ops.IoStatus {
             if (st.reset or st.timed_out) {
                 return if (sent > 0) .{ .bytes = sent } else .{ .err = errno_mod.Errno.ECONNRESET };
             }
+            if (st.state != .ESTABLISHED and st.state != .CLOSE_WAIT) {
+                return if (sent > 0) .{ .bytes = sent } else .{ .err = errno_mod.Errno.EPIPE };
+            }
             if (socket.sockets[s_idx].nonblock or (entry.flags & vfs.O_NONBLOCK) != 0) {
-                return if (sent > 0) .{ .bytes = sent } else .{ .err = errno_mod.Errno.EAGAIN };
+                if (sent == 0) {
+                    epoll.clearEdgeForObject(.SOCKET, s_idx, linux.EPOLLOUT);
+                    return .{ .err = errno_mod.Errno.EAGAIN };
+                }
+                return .{ .bytes = sent };
             }
             if (wait_iters >= 400) {
                 return if (sent > 0) .{ .bytes = sent } else .{ .err = errno_mod.Errno.ETIMEDOUT };
@@ -310,6 +343,155 @@ fn socketPollFn(fd_ctx: *const anyopaque, _: u64, _: u64) u32 {
     return socket.pollMask(s_idx);
 }
 
+fn trimIfName(raw: []const u8) []const u8 {
+    var n: usize = 0;
+    while (n < raw.len and raw[n] != 0) : (n += 1) {}
+    return raw[0..n];
+}
+
+fn socketIoctlFn(fd_ctx: *anyopaque, req: usize, arg: usize) errno_mod.Errno!usize {
+    const entry = @as(*vfs.FdEntry, @ptrCast(@alignCast(fd_ctx)));
+    const s_idx = if (entry.sock_idx != 0) entry.sock_idx else entry.node_idx;
+    if (s_idx >= socket.MAX_SOCKETS or !socket.sockets[s_idx].in_use) {
+        return errno_mod.Errno.EBADF;
+    }
+
+    switch (req) {
+        linux.FIONBIO => {
+            if (arg == 0) return errno_mod.Errno.EFAULT;
+            const nb_val = uaccess.readStruct(i32, arg) catch return errno_mod.Errno.EFAULT;
+            const nonblock = (nb_val != 0);
+            socket.sockets[s_idx].nonblock = nonblock;
+            if (nonblock) {
+                entry.flags |= vfs.O_NONBLOCK;
+            } else {
+                entry.flags &= ~vfs.O_NONBLOCK;
+            }
+            return 0;
+        },
+        linux.FIONREAD => {
+            if (arg == 0) return errno_mod.Errno.EFAULT;
+            const avail: i32 = if (socket.sockets[s_idx].tcp_conn_idx) |conn_idx|
+                @intCast(tcp.kernelConnStatus(conn_idx).rx_len)
+            else if (socket.sockets[s_idx].dgram_ready)
+                @intCast(socket.sockets[s_idx].dgram_len)
+            else
+                @intCast(socket.sockets[s_idx].rx_count);
+            uaccess.writeStruct(i32, arg, &avail) catch return errno_mod.Errno.EFAULT;
+            return 0;
+        },
+        linux.SIOCGIFNAME => {
+            if (arg == 0) return errno_mod.Errno.EFAULT;
+            var ifr = uaccess.readStruct(linux.IfReq, arg) catch return errno_mod.Errno.EFAULT;
+            if (ifr.ifr_ifru.ifindex <= 0) return errno_mod.Errno.ENODEV;
+            netdev.ensureInit();
+            const d_idx = netdev.lookupByIfindex(@intCast(ifr.ifr_ifru.ifindex)) orelse return errno_mod.Errno.ENODEV;
+            const dev = netdev.getConst(d_idx) orelse return errno_mod.Errno.ENODEV;
+            @memset(&ifr.ifr_name, 0);
+            const nlen = @min(dev.name_len, 15);
+            @memcpy(ifr.ifr_name[0..nlen], dev.name_buf[0..nlen]);
+            uaccess.writeStruct(linux.IfReq, arg, &ifr) catch return errno_mod.Errno.EFAULT;
+            return 0;
+        },
+        linux.SIOCGIFINDEX,
+        linux.SIOCGIFFLAGS,
+        linux.SIOCSIFFLAGS,
+        linux.SIOCGIFADDR,
+        linux.SIOCSIFADDR,
+        linux.SIOCGIFMTU,
+        linux.SIOCSIFMTU,
+        linux.SIOCGIFHWADDR,
+        linux.SIOCETHTOOL,
+        linux.SIOCSHWTSTAMP,
+        linux.SIOCGHWTSTAMP,
+        => {
+            if (arg == 0) return errno_mod.Errno.EFAULT;
+            var ifr = uaccess.readStruct(linux.IfReq, arg) catch return errno_mod.Errno.EFAULT;
+            netdev.ensureInit();
+            const name = trimIfName(&ifr.ifr_name);
+            const d_idx = netdev.lookupByName(name) orelse return errno_mod.Errno.ENODEV;
+            const dev = netdev.get(d_idx) orelse return errno_mod.Errno.ENODEV;
+
+            switch (req) {
+                linux.SIOCGIFINDEX => {
+                    ifr.ifr_ifru.ifindex = @intCast(dev.ifindex);
+                    uaccess.writeStruct(linux.IfReq, arg, &ifr) catch return errno_mod.Errno.EFAULT;
+                },
+                linux.SIOCGIFFLAGS => {
+                    ifr.ifr_ifru.flags = @bitCast(@as(u16, @truncate(dev.flags)));
+                    uaccess.writeStruct(linux.IfReq, arg, &ifr) catch return errno_mod.Errno.EFAULT;
+                },
+                linux.SIOCSIFFLAGS => {
+                    const req_flags: u32 = @as(u16, @bitCast(ifr.ifr_ifru.flags));
+                    var new_flags = (dev.flags & ~@as(u32, 0xFFFF)) | req_flags;
+                    if ((new_flags & netdev.IFF_UP) != 0 and dev.phy_cfg.link_up) {
+                        new_flags |= netdev.IFF_RUNNING;
+                    } else if ((new_flags & netdev.IFF_UP) == 0) {
+                        new_flags &= ~netdev.IFF_RUNNING;
+                    }
+                    _ = netdev.setFlags(d_idx, new_flags);
+                },
+                linux.SIOCGIFMTU => {
+                    ifr.ifr_ifru.mtu = @intCast(dev.mtu);
+                    uaccess.writeStruct(linux.IfReq, arg, &ifr) catch return errno_mod.Errno.EFAULT;
+                },
+                linux.SIOCSIFMTU => {
+                    if (ifr.ifr_ifru.mtu < 68) return errno_mod.Errno.EINVAL;
+                    if (!netdev.setMtu(d_idx, @intCast(ifr.ifr_ifru.mtu))) {
+                        return errno_mod.Errno.EINVAL;
+                    }
+                },
+                linux.SIOCGIFHWADDR => {
+                    ifr.ifr_ifru.addr = .{
+                        .sa_family = dev.arp_type,
+                        .sa_data = @splat(0),
+                    };
+                    @memcpy(ifr.ifr_ifru.addr.sa_data[0..6], &dev.mac);
+                    uaccess.writeStruct(linux.IfReq, arg, &ifr) catch return errno_mod.Errno.EFAULT;
+                },
+                linux.SIOCGIFADDR => {
+                    const ip = if (dev.kind == .loopback)
+                        [4]u8{ 127, 0, 0, 1 }
+                    else if (!std.mem.eql(u8, &dev.ip, &[_]u8{ 0, 0, 0, 0 }))
+                        dev.ip
+                    else if (dev.kind == .virtio_net and dev.nic_slot == @as(?usize, 0))
+                        netstack.getLocalIp()
+                    else
+                        [4]u8{ 0, 0, 0, 0 };
+                    const sin = linux.SockAddrIn{
+                        .sin_family = socket.AF_INET,
+                        .sin_port = 0,
+                        .sin_addr = std.mem.readInt(u32, &ip, .little),
+                    };
+                    @memcpy(ifr.ifr_ifru.raw[0..@sizeOf(linux.SockAddrIn)], std.mem.asBytes(&sin));
+                    uaccess.writeStruct(linux.IfReq, arg, &ifr) catch return errno_mod.Errno.EFAULT;
+                },
+                linux.SIOCSIFADDR => {
+                    const sin = @as(*align(1) const linux.SockAddrIn, @ptrCast(&ifr.ifr_ifru.raw[0])).*;
+                    if (sin.sin_family != socket.AF_INET) return errno_mod.Errno.EAFNOSUPPORT;
+                    std.mem.writeInt(u32, &dev.ip, sin.sin_addr, .little);
+                },
+                linux.SIOCETHTOOL => {
+                    try ethtool.handleIoctl(d_idx, ifr.ifr_ifru.data);
+                },
+                linux.SIOCSHWTSTAMP => {
+                    if (ifr.ifr_ifru.data == 0) return errno_mod.Errno.EFAULT;
+                    const cfg = uaccess.readStruct(phy.HwtstampConfig, ifr.ifr_ifru.data) catch return errno_mod.Errno.EFAULT;
+                    dev.phy_cfg.hwtstamp_cfg = cfg;
+                    uaccess.writeStruct(phy.HwtstampConfig, ifr.ifr_ifru.data, &dev.phy_cfg.hwtstamp_cfg) catch return errno_mod.Errno.EFAULT;
+                },
+                linux.SIOCGHWTSTAMP => {
+                    if (ifr.ifr_ifru.data == 0) return errno_mod.Errno.EFAULT;
+                    uaccess.writeStruct(phy.HwtstampConfig, ifr.ifr_ifru.data, &dev.phy_cfg.hwtstamp_cfg) catch return errno_mod.Errno.EFAULT;
+                },
+                else => unreachable,
+            }
+            return 0;
+        },
+        else => return errno_mod.Errno.ENOTTY,
+    }
+}
+
 pub const SOCKET_OPS: ops.FileOps = .{
     .read = socketReadFn,
     .write = socketWriteFn,
@@ -317,7 +499,7 @@ pub const SOCKET_OPS: ops.FileOps = .{
     .lseek = espipeLseek,
     .stat = socketStat,
     .getdents = enotdirGetdents,
-    .ioctl = enottyIoctl,
+    .ioctl = socketIoctlFn,
     .retain = socketRetain,
     .close = socketClose,
     .poll = socketPollFn,
@@ -740,11 +922,13 @@ pub fn retainFd(entry: vfs.FdEntry) void {
 }
 
 pub fn closeFdEntry(entry: *vfs.FdEntry) void {
-    const fops = resolveOps(entry);
-    if (fops.close(entry)) |peer_idx| {
+    var saved = entry.*;
+    const fops = resolveOps(&saved);
+    entry.* = .{ .node_idx = 1 };
+    if (fops.close(&saved)) |peer_idx| {
         task.wakeSocketReadWaiters(peer_idx);
     }
-    entry.* = .{};
+    @atomicStore(usize, &entry.node_idx, 0, .release);
 }
 
 pub fn resolveAtBaseDir(dirfd: isize, path_str: []const u8) errno_mod.Errno![]const u8 {
@@ -2447,6 +2631,12 @@ noinline fn handleFcntl(fd: usize, cmd: usize, arg: usize) isize {
         3 => return @intCast(cur_task.fd_table[fd].flags), // F_GETFL
         4 => { // F_SETFL
             cur_task.fd_table[fd].flags = @truncate(arg);
+            if (cur_task.fd_table[fd].kind == .SOCKET) {
+                const s_idx = if (cur_task.fd_table[fd].sock_idx != 0) cur_task.fd_table[fd].sock_idx else cur_task.fd_table[fd].node_idx;
+                if (s_idx < socket.MAX_SOCKETS and socket.sockets[s_idx].in_use) {
+                    socket.sockets[s_idx].nonblock = (arg & vfs.O_NONBLOCK) != 0;
+                }
+            }
             return 0;
         },
         else => return 0,

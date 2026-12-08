@@ -97,7 +97,7 @@ pub fn validateBackend(comptime B: type) void {
         requireDecl(B, "irq_controller_name");
 
         requireDecl(B, "cpu");
-        for ([_][]const u8{ "relax", "halt", "debugBreak", "framePointer", "setTlsBase", "getTlsBase" }) |n| {
+        for ([_][]const u8{ "relax", "halt", "debugBreak", "framePointer", "setTlsBase", "getTlsBase", "saveFpuState", "restoreFpuState" }) |n| {
             requireDecl(B.cpu, n);
         }
 
@@ -172,6 +172,7 @@ pub fn validateBackend(comptime B: type) void {
 
         requireDecl(B, "time");
         requireDecl(B.time, "readCycles");
+        requireDecl(B.time, "cpuid");
 
         requireDecl(B, "platform");
         for ([_][]const u8{

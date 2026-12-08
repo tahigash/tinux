@@ -137,6 +137,47 @@ fn retainLegacyFd(e: *const vfs.FdEntry) void {
     }
 }
 
+pub const FilesTable = struct {
+    ref_count: std.atomic.Value(usize) = .init(1),
+    entries: [vfs.MAX_OPEN_FILES]vfs.FdEntry = @splat(.{}),
+};
+
+var empty_fd_table: [vfs.MAX_OPEN_FILES]vfs.FdEntry = @splat(.{});
+
+fn allocFilesTable() ?*FilesTable {
+    const ft = heap.allocator().create(FilesTable) catch return null;
+    ft.* = .{};
+    return ft;
+}
+
+fn cloneFilesTable(src: *const [vfs.MAX_OPEN_FILES]vfs.FdEntry) ?*FilesTable {
+    const ft = allocFilesTable() orelse return null;
+    ft.entries = src.*;
+    for (&ft.entries) |*e| {
+        if (e.kind == .UNUSED) {
+            e.* = .{};
+            continue;
+        }
+        if (e.ops) |fops| {
+            fops.retain(e);
+        } else {
+            retainLegacyFd(e);
+        }
+    }
+    return ft;
+}
+
+pub const DEFAULT_FPU_STATE: [512]u8 align(16) = blk: {
+    var buf: [512]u8 = @splat(0);
+    // x87 FCW = 0x037F (all exceptions masked, 64-bit precision, round-to-nearest)
+    buf[0] = 0x7F;
+    buf[1] = 0x03;
+    // MXCSR = 0x1F80 (all SSE exceptions masked, round-to-nearest)
+    buf[24] = 0x80;
+    buf[25] = 0x1F;
+    break :blk buf;
+};
+
 pub const Task = struct {
     pid: usize = 0,
     tgid: usize = 0,
@@ -154,6 +195,7 @@ pub const Task = struct {
     saved_frame: *SyscallFrame = undefined,
     saved_trap_frame: ?*idt.TrapFrame = null,
     fs_base: u64 = 0,
+    fpu_state: [512]u8 align(16) = DEFAULT_FPU_STATE,
     initial_brk: usize = 0,
     current_brk: usize = 0,
     next_mmap_vaddr: usize = DEFAULT_MMAP_BASE,
@@ -164,6 +206,13 @@ pub const Task = struct {
     wait_pipe_idx: usize = 0,
     wait_sock_idx: usize = 0,
     wait_futex_paddr: usize = 0,
+    wait_futex_bitset: u32 = 0xFFFF_FFFF,
+    futex_has_deadline: bool = false,
+    futex_deadline_ns: u64 = 0,
+    futex_timed_out: bool = false,
+    futex_wait_frame: ?*SyscallFrame = null,
+    sleep_active: bool = false,
+    sleep_deadline_ns: u64 = 0,
     wait_epoll_idx: usize = 0,
     wait_efd_idx: usize = 0,
     wait_tfd_idx: usize = 0,
@@ -197,7 +246,8 @@ pub const Task = struct {
     proc_stat_buf: [256]u8 = @splat(0),
     proc_status_buf: [256]u8 = @splat(0),
     proc_cmdline_buf: [128]u8 = @splat(0),
-    fd_table: [vfs.MAX_OPEN_FILES]vfs.FdEntry = @splat(.{}),
+    files: ?*FilesTable = null,
+    fd_table: *[vfs.MAX_OPEN_FILES]vfs.FdEntry = &empty_fd_table,
     cred: sec_domain.TaskCred = .{},
     uts_ns_idx: usize = sec_ns.ROOT_NS_IDX,
     pid_ns_idx: usize = sec_ns.ROOT_NS_IDX,
@@ -262,6 +312,14 @@ pub const Task = struct {
         self.comm_len = n;
     }
 
+    pub fn setThreadName(self: *Task, name: []const u8) void {
+        const max_len = @min(self.comm_buf.len - 1, 15);
+        const n = @min(name.len, max_len);
+        @memset(&self.comm_buf, 0);
+        @memcpy(self.comm_buf[0..n], name[0..n]);
+        self.comm_len = n;
+    }
+
     pub fn comm(self: *const Task) []const u8 {
         if (self.comm_len == 0) return "tinux_task";
         return self.comm_buf[0..self.comm_len];
@@ -289,21 +347,35 @@ pub const Task = struct {
     }
 
     pub fn closeAllFds(self: *Task) void {
-        for (&self.fd_table) |*e| {
-            if (e.kind == .UNUSED) continue;
-            if (e.ops) |fops| {
-                if (fops.close(e)) |peer_idx| {
-                    wakeSocketReadWaiters(peer_idx);
+        const f = self.files orelse return;
+        self.files = null;
+        self.fd_table = &empty_fd_table;
+        if (f.ref_count.fetchSub(1, .acq_rel) == 1) {
+            for (&f.entries) |*e| {
+                if (e.kind == .UNUSED) continue;
+                if (e.ops) |fops| {
+                    if (fops.close(e)) |peer_idx| {
+                        wakeSocketReadWaiters(peer_idx);
+                    }
+                } else {
+                    closeLegacyFd(e);
                 }
-            } else {
-                closeLegacyFd(e);
+                e.* = .{};
             }
-            e.* = .{};
+            heap.allocator().destroy(f);
         }
     }
 
     pub fn closeCloexecFds(self: *Task) void {
-        for (&self.fd_table) |*e| {
+        const cur_files = self.files orelse return;
+        if (cur_files.ref_count.load(.acquire) > 1) {
+            // Unshare before execve strips FD_CLOEXEC descriptors so peer threads are unaffected.
+            const priv = cloneFilesTable(&cur_files.entries) orelse return;
+            self.closeAllFds();
+            self.files = priv;
+            self.fd_table = &priv.entries;
+        }
+        for (self.fd_table) |*e| {
             if (e.cloexec and e.kind != .UNUSED) {
                 if (e.ops) |fops| {
                     if (fops.close(e)) |peer_idx| {
@@ -387,6 +459,7 @@ fn releaseTaskSecurityRefs(t: *Task) void {
 }
 
 fn destroyDetachedTask(t: *Task) void {
+    t.closeAllFds();
     releaseTaskSecurityRefs(t);
     if (t.as_idx) |as_i| {
         t.as_idx = null;
@@ -418,6 +491,7 @@ pub fn freeTaskSlot(idx: usize) void {
         }
     }
     if (detached) |t| {
+        t.closeAllFds();
         releaseTaskSecurityRefs(t);
         if (t.kernel_stack_top != 0) {
             kstack.free(t.kernel_stack_top);
@@ -590,21 +664,38 @@ pub fn initPid1(pml4_phys: usize, initial_brk: usize, comm_name: []const u8) *Ta
     };
     t0.setComm(comm_name);
     t0.setExePath(comm_name);
-    vfs.initTaskFdTable(&t0.fd_table);
+    const ft = allocFilesTable() orelse @panic("Task: failed to allocate PID 1 files table");
+    vfs.initTaskFdTable(&ft.entries);
+    t0.files = ft;
+    t0.fd_table = &ft.entries;
     current_task_idx = idx;
     percpu.setCurrentTaskIndex(idx);
     next_pid.store(2, .seq_cst);
     activateTask(idx);
+    hal.cpu.restoreFpuState(&t0.fpu_state);
     return t0;
+}
+
+pub fn saveTaskFpuState(idx: usize) void {
+    if (idx == percpu.IDLE_TASK_IDX) return;
+    if (getTaskAt(idx)) |t| {
+        hal.cpu.saveFpuState(&t.fpu_state);
+    }
 }
 
 pub fn activateTask(next_idx: usize) void {
     const cpu = percpu.current();
-    if (!sched.isSmpEnabled()) {
+    const smp = sched.isSmpEnabled();
+    var switched_on_up = false;
+    if (!smp) {
         const prev_idx = currentTaskIndex();
-        if (prev_idx != next_idx and prev_idx != percpu.IDLE_TASK_IDX) {
-            if (getTaskAt(prev_idx)) |prev| {
-                prev.on_cpu.store(-1, .release);
+        if (prev_idx != next_idx) {
+            switched_on_up = true;
+            if (prev_idx != percpu.IDLE_TASK_IDX) {
+                if (getTaskAt(prev_idx)) |prev| {
+                    hal.cpu.saveFpuState(&prev.fpu_state);
+                    prev.on_cpu.store(-1, .release);
+                }
             }
         }
     }
@@ -616,13 +707,16 @@ pub fn activateTask(next_idx: usize) void {
     cpu.need_resched = 0;
 
     const t = task_slots.items[next_idx].?;
-    if (!sched.isSmpEnabled()) {
+    if (!smp) {
         t.on_cpu.store(@intCast(cpu.cpu_id), .release);
     }
     storeState(t, .RUNNING);
     syscall_arch.setKernelRsp(t.kernel_stack_top);
     vmm.loadCr3(t.pml4_phys);
     hal.cpu.setTlsBase(t.fs_base);
+    if (smp or switched_on_up) {
+        hal.cpu.restoreFpuState(&t.fpu_state);
+    }
 }
 
 pub fn forkCurrentTask(frame: *SyscallFrame) ?usize {
@@ -638,7 +732,19 @@ pub fn forkCurrentTask(frame: *SyscallFrame) ?usize {
         child_pml4 = vmm.cloneUserPml4Cow(parent.pml4_phys) orelse return null;
     }
 
+    const child_files = cloneFilesTable(parent.fd_table) orelse return null;
+
     const child_idx = allocTaskSlot() orelse {
+        for (&child_files.entries) |*e| {
+            if (e.kind == .UNUSED) continue;
+            if (e.ops) |fops| {
+                if (fops.close(e)) |peer_idx| wakeSocketReadWaiters(peer_idx);
+            } else {
+                closeLegacyFd(e);
+            }
+            e.* = .{};
+        }
+        heap.allocator().destroy(child_files);
         if (child_as_idx) |c_as| {
             vma.release(c_as);
         } else {
@@ -660,6 +766,8 @@ pub fn forkCurrentTask(frame: *SyscallFrame) ?usize {
     const child_vpid: usize = if (child_pid_ns == sec_ns.ROOT_NS_IDX) assigned_pid else sec_ns.allocVpid(child_pid_ns, assigned_pid);
     const child_vparent_pid: usize = if (child_pid_ns != parent.pid_ns_idx) 0 else parent.visiblePid();
 
+    hal.cpu.saveFpuState(&parent.fpu_state);
+
     child.* = .{
         .pid = assigned_pid,
         .tgid = assigned_pid,
@@ -676,6 +784,7 @@ pub fn forkCurrentTask(frame: *SyscallFrame) ?usize {
         .kernel_stack_top = child_stack_top,
         .saved_trap_frame = null,
         .fs_base = parent.fs_base,
+        .fpu_state = parent.fpu_state,
         .initial_brk = parent.initial_brk,
         .current_brk = parent.current_brk,
         .next_mmap_vaddr = parent.next_mmap_vaddr,
@@ -687,7 +796,8 @@ pub fn forkCurrentTask(frame: *SyscallFrame) ?usize {
         .exe_path_len = parent.exe_path_len,
         .cmdline_buf = parent.cmdline_buf,
         .cmdline_len = parent.cmdline_len,
-        .fd_table = parent.fd_table,
+        .files = child_files,
+        .fd_table = &child_files.entries,
         .cred = parent.cred,
         .uts_ns_idx = parent.uts_ns_idx,
         .pid_ns_idx = child_pid_ns,
@@ -710,15 +820,6 @@ pub fn forkCurrentTask(frame: *SyscallFrame) ?usize {
         .alarm_wake_tick = 0,
         .itimer_interval_ticks = 0,
     };
-
-    for (&child.fd_table) |*e| {
-        if (e.kind == .UNUSED) continue;
-        if (e.ops) |fops| {
-            fops.retain(e);
-        } else {
-            retainLegacyFd(e);
-        }
-    }
 
     const child_frame_ptr = @as(*SyscallFrame, @ptrFromInt(child_stack_top - @sizeOf(SyscallFrame)));
     child_frame_ptr.* = frame.*;
@@ -744,6 +845,7 @@ pub fn cloneCurrentTask(
     const parent = currentTask();
 
     const is_vm_shared = (flags & 0x0100) != 0; // CLONE_VM
+    const is_files_shared = (flags & 0x0400) != 0; // CLONE_FILES
     const is_thread_flag = (flags & 0x0001_0000) != 0; // CLONE_THREAD
     const is_new_mnt = (flags & 0x0002_0000) != 0; // CLONE_NEWNS
     const is_settls = (flags & 0x0008_0000) != 0; // CLONE_SETTLS
@@ -844,6 +946,8 @@ pub fn cloneCurrentTask(
     else
         parent.visiblePid();
 
+    hal.cpu.saveFpuState(&parent.fpu_state);
+
     child.* = .{
         .pid = assigned_pid,
         .tgid = if (is_thread_flag) parent.tgid else assigned_pid,
@@ -860,6 +964,7 @@ pub fn cloneCurrentTask(
         .kernel_stack_top = child_stack_top,
         .saved_trap_frame = null,
         .fs_base = if (is_settls) @intCast(newtls) else parent.fs_base,
+        .fpu_state = parent.fpu_state,
         .initial_brk = parent.initial_brk,
         .current_brk = parent.current_brk,
         .next_mmap_vaddr = parent.next_mmap_vaddr,
@@ -872,7 +977,6 @@ pub fn cloneCurrentTask(
         .exe_path_len = parent.exe_path_len,
         .cmdline_buf = parent.cmdline_buf,
         .cmdline_len = parent.cmdline_len,
-        .fd_table = parent.fd_table,
         .cred = parent.cred,
         .uts_ns_idx = child_uts_ns,
         .pid_ns_idx = child_pid_ns,
@@ -919,14 +1023,25 @@ pub fn cloneCurrentTask(
         };
     }
 
-    // Duplicate FDs and increase ref counts (pipe/socket/epoll)
-    for (&child.fd_table) |*e| {
-        if (e.kind == .UNUSED) continue;
-        if (e.ops) |fops| {
-            fops.retain(e);
-        } else {
-            retainLegacyFd(e);
+    if (is_files_shared) {
+        if (parent.files) |pf| {
+            _ = pf.ref_count.fetchAdd(1, .acq_rel);
+            child.files = pf;
+            child.fd_table = &pf.entries;
         }
+    } else {
+        const child_files = cloneFilesTable(parent.fd_table) orelse {
+            if (child_as_idx) |c_as| {
+                vma.release(c_as);
+            } else if (!is_vm_shared) {
+                vmm.destroyUserPml4(child_pml4);
+            }
+            child.on_cpu.store(-1, .seq_cst);
+            freeTaskSlot(child_idx);
+            return null;
+        };
+        child.files = child_files;
+        child.fd_table = &child_files.entries;
     }
 
     // Set up child's saved frame on child's kernel stack
@@ -1205,15 +1320,23 @@ pub fn wakeTaskByIndex(idx: usize) void {
     }
 }
 
-pub fn wakeFutexTaskByIndex(idx: usize, paddr: usize) bool {
+pub fn wakeFutexTaskByIndexBitset(idx: usize, paddr: usize, bitset: u32) bool {
     var woke = false;
     {
         const guard = task_table_lock.acquire();
         defer guard.release();
         if (getTaskAt(idx)) |t| {
-            if (t.state == .WAITING_FUTEX and t.wait_futex_paddr == paddr) {
+            if (t.state == .WAITING_FUTEX and t.wait_futex_paddr == paddr and (t.wait_futex_bitset & bitset) != 0) {
                 storeState(t, .READY);
                 t.wait_futex_paddr = 0;
+                t.wait_futex_bitset = 0xFFFF_FFFF;
+                t.futex_has_deadline = false;
+                t.futex_deadline_ns = 0;
+                t.futex_timed_out = false;
+                if (t.futex_wait_frame) |wf| {
+                    wf.rax = 0;
+                    t.futex_wait_frame = null;
+                }
                 woke = true;
             }
         }
@@ -1225,8 +1348,12 @@ pub fn wakeFutexTaskByIndex(idx: usize, paddr: usize) bool {
     return woke;
 }
 
-pub fn wakeFutexWaitersFallback(paddr: usize, max_wake: usize) usize {
-    if (max_wake == 0) return 0;
+pub fn wakeFutexTaskByIndex(idx: usize, paddr: usize) bool {
+    return wakeFutexTaskByIndexBitset(idx, paddr, 0xFFFF_FFFF);
+}
+
+pub fn wakeFutexWaitersFallbackBitset(paddr: usize, max_wake: usize, bitset: u32) usize {
+    if (max_wake == 0 or bitset == 0) return 0;
     var batch: [64]usize = undefined;
     var count: usize = 0;
     {
@@ -1234,9 +1361,17 @@ pub fn wakeFutexWaitersFallback(paddr: usize, max_wake: usize) usize {
         defer guard.release();
         for (task_slots.items, 0..) |slot_opt, idx| {
             const t = slot_opt orelse continue;
-            if (t.state == .WAITING_FUTEX and t.wait_futex_paddr == paddr) {
+            if (t.state == .WAITING_FUTEX and t.wait_futex_paddr == paddr and (t.wait_futex_bitset & bitset) != 0) {
                 storeState(t, .READY);
                 t.wait_futex_paddr = 0;
+                t.wait_futex_bitset = 0xFFFF_FFFF;
+                t.futex_has_deadline = false;
+                t.futex_deadline_ns = 0;
+                t.futex_timed_out = false;
+                if (t.futex_wait_frame) |wf| {
+                    wf.rax = 0;
+                    t.futex_wait_frame = null;
+                }
                 batch[count] = idx;
                 count += 1;
                 if (count >= max_wake or count == batch.len) break;
@@ -1245,6 +1380,10 @@ pub fn wakeFutexWaitersFallback(paddr: usize, max_wake: usize) usize {
     }
     finishWakeList(batch[0..count]);
     return count;
+}
+
+pub fn wakeFutexWaitersFallback(paddr: usize, max_wake: usize) usize {
+    return wakeFutexWaitersFallbackBitset(paddr, max_wake, 0xFFFF_FFFF);
 }
 
 pub fn wakeParentIfWaiting(parent_pid: usize) void {
@@ -1334,6 +1473,7 @@ pub fn wakeSleepingTasks(now_ticks: u64) void {
         }
     }
     finishWakeList(batch[0..count]);
+    @import("futex.zig").expireTimedOutWaiters(@import("../drivers/clock.zig").nowMonotonicNs());
 }
 
 pub fn wakeTtyWaiters() void {
@@ -1540,4 +1680,12 @@ pub fn scheduleNextOrWait() usize {
 
         timer.waitForNextTick();
     }
+}
+
+test "Task fpu_state alignment and DEFAULT_FPU_STATE layout" {
+    try std.testing.expect(@alignOf(Task) >= 16);
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Task, "fpu_state") % 16);
+    try std.testing.expectEqual(@as(usize, 512), DEFAULT_FPU_STATE.len);
+    try std.testing.expectEqual(@as(u16, 0x037F), std.mem.readInt(u16, DEFAULT_FPU_STATE[0..2], .little));
+    try std.testing.expectEqual(@as(u32, 0x1F80), std.mem.readInt(u32, DEFAULT_FPU_STATE[24..28], .little));
 }

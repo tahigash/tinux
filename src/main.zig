@@ -16,6 +16,7 @@ const heap = @import("mm/heap.zig");
 const dma = @import("mm/dma.zig");
 const syscall_arch = hal.syscall;
 const timer = @import("drivers/timer.zig");
+const clock = @import("drivers/clock.zig");
 const stream = @import("io/stream.zig");
 const fs_ops = @import("fs/ops.zig");
 const vfs = @import("fs/vfs.zig");
@@ -125,6 +126,7 @@ comptime {
     std.testing.refAllDecls(pty);
     std.testing.refAllDecls(chacha20);
     std.testing.refAllDecls(sysfs);
+    std.testing.refAllDecls(clock);
 }
 
 pub const TaskId = enum {
@@ -167,6 +169,14 @@ pub const TaskId = enum {
     TASK_037,
     TASK_038,
     TASK_039,
+    TASK_040,
+    TASK_041,
+    TASK_042,
+    TASK_043,
+    TASK_044,
+    TASK_045,
+    TASK_046,
+    TASK_047,
 
     pub fn toSlice(self: TaskId) []const u8 {
         return switch (self) {
@@ -209,6 +219,14 @@ pub const TaskId = enum {
             .TASK_037 => "TASK-037",
             .TASK_038 => "TASK-038",
             .TASK_039 => "TASK-039",
+            .TASK_040 => "TASK-040",
+            .TASK_041 => "TASK-041",
+            .TASK_042 => "TASK-042",
+            .TASK_043 => "TASK-043",
+            .TASK_044 => "TASK-044",
+            .TASK_045 => "TASK-045",
+            .TASK_046 => "TASK-046",
+            .TASK_047 => "TASK-047",
         };
     }
 
@@ -550,6 +568,13 @@ fn runFullKernel(target_task: TaskId) noreturn {
         timer.init();
         serial.writeString("[TINUX_TIMER] 8259A PIC & 8254 PIT (100Hz) initialized\n");
     }
+
+    clock.init();
+    serial.print("[TINUX_CLOCK] Calibrated RDTSC ({d} Hz via {s}), RTC epoch={d}s, TAI=+37s\n", .{
+        clock.tscHz(),
+        clock.calibrationMethod(),
+        clock.bootEpochSec(),
+    });
 
     vfs.init();
     pipe_mod.init();

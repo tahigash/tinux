@@ -12,7 +12,10 @@ const tarfs = @import("tarfs.zig");
 const ext2 = @import("ext2.zig");
 const virtiofs = @import("virtiofs.zig");
 const virtio_net = @import("../drivers/virtio_net.zig");
+const clock = @import("../drivers/clock.zig");
 const netstack = @import("../net/netstack.zig");
+const netdev = @import("../net/netdev.zig");
+const phy = @import("../net/phy.zig");
 const hal = @import("../arch/hal.zig");
 const sec_ns = @import("../security/ns.zig");
 const sec_policy = @import("../security/policy.zig");
@@ -35,7 +38,8 @@ pub fn recordUdpHistory(port: u16) void {
 var net_unix_buf: [2048]u8 = undefined;
 
 var net_arp_buf: [1024]u8 = undefined;
-var net_dev_buf: [1024]u8 = undefined;
+var net_dev_buf: [4096]u8 = undefined;
+var tinux_phy_buf: [4096]u8 = undefined;
 var net_route_buf: [1024]u8 = undefined;
 var net_dhcp_buf: [512]u8 = undefined;
 var virtio_net_buf: [768]u8 = undefined;
@@ -194,6 +198,7 @@ pub fn initAndRegister() void {
         vfs.S_IFREG | 0o444,
         "state: INIT\n",
     );
+    _ = vfs.registerNode("proc/tinux_phy", vfs.S_IFREG | 0o644, "tinux_phy_abi: 1\n");
 
     refreshDynamicNodes();
     refreshDomain();
@@ -521,26 +526,61 @@ pub fn refreshDynamicNodes() void {
     }
     _ = vfs.registerNode("proc/net/arp", vfs.S_IFREG | 0o444, net_arp_buf[0..arp_pos]);
 
-    // /proc/net/dev
+    // /proc/net/dev (all registered NetDevs)
+    netdev.ensureInit();
     var dev_pos: usize = 0;
     const dev_hdr =
         "Inter-|   Receive                                                |  Transmit\n" ++
-        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n";
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n";
     @memcpy(net_dev_buf[dev_pos .. dev_pos + dev_hdr.len], dev_hdr);
     dev_pos += dev_hdr.len;
 
-    var dev_row_buf: [128]u8 = undefined;
-    const dev_row = std.fmt.bufPrint(
-        &dev_row_buf,
-        "  eth0:{d:>8}{d:>8}    0    0    0     0          0         0{d:>9}{d:>8}\n",
-        .{ virtio_net.rx_bytes, virtio_net.rx_packets, virtio_net.tx_bytes, virtio_net.tx_packets },
-    ) catch "  eth0:       0       0    0    0    0     0          0         0        0       0\n";
+    for (0..netdev.MAX_NETDEVS) |idx| {
+        const d = netdev.getConst(idx) orelse continue;
+        const ifname = d.name();
+        const rx_b = if (d.kind == .virtio_net and d.nic_slot == @as(?usize, 0))
+            @max(d.stats.rx_bytes, @atomicLoad(u64, &virtio_net.rx_bytes, .monotonic))
+        else
+            d.stats.rx_bytes;
+        const rx_p = if (d.kind == .virtio_net and d.nic_slot == @as(?usize, 0))
+            @max(d.stats.rx_packets, @atomicLoad(u64, &virtio_net.rx_packets, .monotonic))
+        else
+            d.stats.rx_packets;
+        const tx_b = if (d.kind == .virtio_net and d.nic_slot == @as(?usize, 0))
+            @max(d.stats.tx_bytes, @atomicLoad(u64, &virtio_net.tx_bytes, .monotonic))
+        else
+            d.stats.tx_bytes;
+        const tx_p = if (d.kind == .virtio_net and d.nic_slot == @as(?usize, 0))
+            @max(d.stats.tx_packets, @atomicLoad(u64, &virtio_net.tx_packets, .monotonic))
+        else
+            d.stats.tx_packets;
 
-    if (dev_pos + dev_row.len <= net_dev_buf.len) {
-        @memcpy(net_dev_buf[dev_pos .. dev_pos + dev_row.len], dev_row);
-        dev_pos += dev_row.len;
+        var dev_row_buf: [200]u8 = undefined;
+        const dev_row = std.fmt.bufPrint(
+            &dev_row_buf,
+            "{s:>6}:{d:>8}{d:>8}{d:>5}{d:>5}    0{d:>6}          0         0{d:>9}{d:>8}{d:>5}{d:>5}    0     0       0          0\n",
+            .{
+                ifname,
+                rx_b,
+                rx_p,
+                d.stats.rx_errors,
+                d.stats.rx_dropped,
+                d.stats.rx_frame_errors,
+                tx_b,
+                tx_p,
+                d.stats.tx_errored_frames,
+                d.stats.tx_dropped,
+            },
+        ) catch continue;
+
+        if (dev_pos + dev_row.len <= net_dev_buf.len) {
+            @memcpy(net_dev_buf[dev_pos .. dev_pos + dev_row.len], dev_row);
+            dev_pos += dev_row.len;
+        }
     }
     _ = vfs.registerNode("proc/net/dev", vfs.S_IFREG | 0o444, net_dev_buf[0..dev_pos]);
+
+    refreshTinuxPhy();
 
     // /proc/net/route
     const route_slice = netstack.getRouteTable().formatProcRoute(&net_route_buf);
@@ -713,6 +753,139 @@ pub fn refreshUring() void {
 pub fn refreshUnwind() void {
     const slice = unwind.formatProcUnwind(&unwind_buf);
     _ = vfs.registerNode("proc/unwind", vfs.S_IFREG | 0o444, slice);
+}
+
+pub fn applyTinuxPhyCommand(raw: []const u8) void {
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+
+        var toks = std.mem.tokenizeAny(u8, line, " \t=");
+        const first = toks.next() orelse continue;
+        const ifname = if (std.mem.eql(u8, first, "set")) (toks.next() orelse continue) else first;
+        const dev_idx = netdev.lookupByName(ifname) orelse continue;
+        const dev = netdev.get(dev_idx) orelse continue;
+
+        const key = toks.next() orelse continue;
+        if (std.mem.eql(u8, key, "raw_phy_wire")) {
+            _ = netdev.setLinkMode(dev_idx, .raw_phy_wire);
+        } else if (std.mem.eql(u8, key, "ieee8023_mac_filter") or std.mem.eql(u8, key, "ieee8023_dut")) {
+            _ = netdev.setLinkMode(dev_idx, .ieee8023_mac_filter);
+        } else if (std.mem.eql(u8, key, "link_mode")) {
+            const val = toks.next() orelse continue;
+            if (std.mem.eql(u8, val, "raw_phy_wire")) {
+                _ = netdev.setLinkMode(dev_idx, .raw_phy_wire);
+            } else if (std.mem.eql(u8, val, "ieee8023_mac_filter") or std.mem.eql(u8, val, "ieee8023_dut")) {
+                _ = netdev.setLinkMode(dev_idx, .ieee8023_mac_filter);
+            }
+        } else if (std.mem.eql(u8, key, "speed")) {
+            const val = toks.next() orelse continue;
+            if (std.fmt.parseInt(u32, val, 10)) |spd| {
+                _ = dev.phy_cfg.setSpeed(spd);
+            } else |_| {}
+        } else if (std.mem.eql(u8, key, "fec")) {
+            const val = toks.next() orelse continue;
+            if (std.mem.eql(u8, val, "no_fec") or std.mem.eql(u8, val, "none")) {
+                dev.phy_cfg.fec = .no_fec;
+            } else if (std.mem.eql(u8, val, "rs_fec") or std.mem.eql(u8, val, "rs-fec")) {
+                dev.phy_cfg.fec = .rs_fec;
+            } else if (std.mem.eql(u8, val, "rs_fec_kp4") or std.mem.eql(u8, val, "rs-fec-kp4")) {
+                dev.phy_cfg.fec = .rs_fec_kp4;
+            } else if (std.mem.eql(u8, val, "baser_fec") or std.mem.eql(u8, val, "baser-fec")) {
+                dev.phy_cfg.fec = .baser_fec;
+            } else if (std.mem.eql(u8, val, "llrs_fec") or std.mem.eql(u8, val, "llrs-fec")) {
+                dev.phy_cfg.fec = .llrs_fec;
+            } else if (std.mem.eql(u8, val, "auto")) {
+                dev.phy_cfg.fec = .auto;
+            }
+        } else if (std.mem.eql(u8, key, "signaling")) {
+            const val = toks.next() orelse continue;
+            if (std.mem.eql(u8, val, "auto")) {
+                dev.phy_cfg.signaling = .auto;
+            } else if (std.mem.eql(u8, val, "nrz")) {
+                dev.phy_cfg.signaling = .nrz;
+            } else if (std.mem.eql(u8, val, "pam4_53g")) {
+                dev.phy_cfg.signaling = .pam4_53g;
+            } else if (std.mem.eql(u8, val, "pam4_106g")) {
+                dev.phy_cfg.signaling = .pam4_106g;
+            }
+        }
+    }
+}
+
+pub fn refreshTinuxPhy() void {
+    netdev.ensureInit();
+
+    if (vfs.lookupExact("proc/tinux_phy")) |n_idx| {
+        const node = vfs.getNode(n_idx);
+        if (node.rw_data.capacity > 0 and node.size > 0) {
+            var cmd_buf: [256]u8 = undefined;
+            const cpy_len = @min(node.size, cmd_buf.len);
+            @memcpy(cmd_buf[0..cpy_len], node.slice()[0..cpy_len]);
+            applyTinuxPhyCommand(cmd_buf[0..cpy_len]);
+        }
+    }
+
+    var pos: usize = 0;
+    const hdr = std.fmt.bufPrint(
+        tinux_phy_buf[pos..],
+        "tinux_phy_abi: {d}\n" ++
+            "magic: 0x{x:0>8}\n" ++
+            "caps: 0x{x:0>16}\n" ++
+            "max_speed_mbps: 800000\n" ++
+            "speeds_mbps: 10,100,1000,2500,5000,10000,25000,40000,50000,100000,200000,400000,800000\n" ++
+            "fec_modes: no_fec,rs_fec,rs_fec_kp4,baser_fec,llrs_fec,auto\n" ++
+            "signaling_modes: auto,nrz,pam4_53g,pam4_106g\n" ++
+            "phc_device: /dev/ptp0\n" ++
+            "phc_clock_ns: {d}\n" ++
+            "phc_source: {s}\n" ++
+            "tsc_hz: {d}\n",
+        .{
+            phy.PHY_CAP_VERSION,
+            phy.PHY_CAP_MAGIC,
+            phy.ALL_TINUX_PHY_CAPS,
+            clock.nowPhcNs(),
+            clock.calibrationMethod(),
+            clock.tscHz(),
+        },
+    ) catch tinux_phy_buf[0..0];
+    pos += hdr.len;
+
+    for (0..netdev.MAX_NETDEVS) |idx| {
+        const d = netdev.getConst(idx) orelse continue;
+        const row = std.fmt.bufPrint(
+            tinux_phy_buf[pos..],
+            "iface: {s} ifindex={d} kind={s} link_mode={s} phy_mode=0x{x} speed_mbps={d} duplex={s} media={s} signaling={s} fec={s} pause={d}/{d} pfc=0x{x:0>2} carrier={d} rx_pkts={d} tx_pkts={d} rx_errs={d} rx_crc={d} rx_len={d} rx_frame={d} rx_over={d} tx_errored={d}\n",
+            .{
+                d.name(),
+                d.ifindex,
+                d.kind.name(),
+                d.link_mode.name(),
+                d.phy_mode,
+                d.phy_cfg.speed_mbps,
+                d.phy_cfg.duplex.name(),
+                d.phy_cfg.media.name(),
+                d.phy_cfg.effectiveSignaling().name(),
+                d.phy_cfg.effectiveFec().name(),
+                @intFromBool(d.phy_cfg.pause.rx_pause),
+                @intFromBool(d.phy_cfg.pause.tx_pause),
+                d.phy_cfg.pfc.priority_mask,
+                @intFromBool(d.hasCarrier()),
+                d.stats.rx_packets,
+                d.stats.tx_packets,
+                d.stats.rx_errors,
+                d.stats.rx_crc_errors,
+                d.stats.rx_length_errors,
+                d.stats.rx_frame_errors,
+                d.stats.rx_over_errors,
+                d.stats.tx_errored_frames,
+            },
+        ) catch break;
+        pos += row.len;
+    }
+
+    _ = vfs.registerNode("proc/tinux_phy", vfs.S_IFREG | 0o644, tinux_phy_buf[0..pos]);
 }
 
 pub fn refreshSyscallsCpu() void {

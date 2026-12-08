@@ -9,6 +9,7 @@ const task = @import("../proc/task.zig");
 const sched = @import("../proc/sched.zig");
 const signal = @import("../proc/signal.zig");
 const timerfd = @import("../fs/timerfd.zig");
+const tlb = @import("../mm/tlb.zig");
 
 pub const PIC1_CMD: u16 = 0x20;
 pub const PIC1_DATA: u16 = 0x21;
@@ -99,6 +100,7 @@ pub fn onTick() void {
 }
 
 pub fn onLapicTick(frame: *idt.TrapFrame) void {
+    tlb.servicePendingForCurrentCpu();
     const cpu = percpu.current();
     cpu.preempt_ticks += 1;
 

@@ -19,6 +19,7 @@ const sys_net = @import("sys_net.zig");
 const sys_time = @import("sys_time.zig");
 const sys_sec = @import("sys_sec.zig");
 const sys_uring = @import("sys_uring.zig");
+const bpf_xdp = @import("../../net/bpf_xdp.zig");
 
 pub const SyscallOutcome = linux.SyscallOutcome;
 
@@ -237,6 +238,8 @@ pub fn dispatchLinuxSyscall(frame: *SyscallFrame) *SyscallFrame {
                 linux.SYS_IO_URING_ENTER,
                 linux.SYS_IO_URING_REGISTER,
                 => sys_uring.dispatch(num, frame),
+
+                linux.SYS_BPF => bpf_xdp.dispatch(frame),
 
                 else => blk: {
                     @branchHint(.cold);

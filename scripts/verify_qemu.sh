@@ -13,6 +13,9 @@ fi
 if (( TASK_NUM == 40 )); then
     exec bash scripts/verify_aarch64_qemu.sh "$TIMEOUT_SEC"
 fi
+if (( TASK_NUM == 47 )); then
+    exec bash scripts/verify_otgx_e2e.sh "$TIMEOUT_SEC"
+fi
 LOG_FILE="/tmp/tinux_qemu_${TEST_CASE}.log"
 DISK_IMG="/tmp/tinux_disk_${TEST_CASE}.img"
 KERNEL_BIN="zig-out/bin/tinux"
@@ -339,6 +342,21 @@ PY_EOF
         build_musl_c_static "src/user/musl_cli_suite.c" "${INITRAMFS_ROOT}/bin/musl_cli_suite" || exit 1
         build_musl_c_static "src/user/musl_http_tool.c" "${INITRAMFS_ROOT}/bin/musl_http_tool" || exit 1
     fi
+    if (( TASK_NUM >= 41 )) && [[ -f "src/user/otgx_clock_test.zig" ]]; then
+        build_user_elf "src/user/otgx_clock_test.zig" "${INITRAMFS_ROOT}/bin/otgx_clock_test" "-fno-PIE" || exit 1
+    fi
+    if (( TASK_NUM >= 42 )) && [[ -f "src/user/otgx_phy_test.zig" ]]; then
+        build_user_elf "src/user/otgx_phy_test.zig" "${INITRAMFS_ROOT}/bin/otgx_phy_test" "-fno-PIE" || exit 1
+    fi
+    if (( TASK_NUM >= 43 )) && [[ -f "src/user/otgx_netctl_test.zig" ]]; then
+        build_user_elf "src/user/otgx_netctl_test.zig" "${INITRAMFS_ROOT}/bin/otgx_netctl_test" "-fno-PIE" || exit 1
+    fi
+    if (( TASK_NUM >= 44 )) && [[ -f "src/user/otgx_packet_test.zig" ]]; then
+        build_user_elf "src/user/otgx_packet_test.zig" "${INITRAMFS_ROOT}/bin/otgx_packet_test" "-fno-PIE" || exit 1
+    fi
+    if (( TASK_NUM >= 45 )) && [[ -f "src/user/otgx_xdp_test.zig" ]]; then
+        build_user_elf "src/user/otgx_xdp_test.zig" "${INITRAMFS_ROOT}/bin/otgx_xdp_test" "-fno-PIE" || exit 1
+    fi
     "$PYTHON_BIN" tools/cpio_writer.py "$INITRAMFS_ROOT" .cache/initramfs.cpio
 fi
 # ------------------------------------------------------------------------------
@@ -397,6 +415,9 @@ GUEST_FWD_PORT=""
 if (( TASK_NUM == 33 || TASK_NUM == 38 )); then
     GUEST_FWD_PORT=$("$PYTHON_BIN" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
     QEMU_ARGS+=(-netdev "user,id=net0,net=10.0.3.0/24,dhcpstart=10.0.3.20,host=10.0.3.2,dns=10.0.3.3,hostfwd=tcp:127.0.0.1:${GUEST_FWD_PORT}-10.0.3.20:8080" -device "virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off")
+elif (( TASK_NUM == 42 )); then
+    QEMU_ARGS+=(-netdev "user,id=net0,net=10.0.3.0/24,dhcpstart=10.0.3.20,host=10.0.3.2,dns=10.0.3.3" -device "virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off")
+    QEMU_ARGS+=(-netdev "user,id=net1,net=10.0.4.0/24,dhcpstart=10.0.4.20,host=10.0.4.2,dns=10.0.4.3" -device "virtio-net-pci,netdev=net1,disable-legacy=on,disable-modern=off")
 elif (( TASK_NUM >= 31 )); then
     QEMU_ARGS+=(-netdev "user,id=net0,net=10.0.3.0/24,dhcpstart=10.0.3.20,host=10.0.3.2,dns=10.0.3.3" -device "virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off")
 elif (( TASK_NUM >= 17 )); then
@@ -1046,6 +1067,102 @@ for idx, cmd in enumerate(commands):
     time.sleep(9.5 if idx in (2, 4) else (4.5 if idx == 3 else 0.35))
 EOF
             ;;
+        41)
+            "$PYTHON_BIN" - << 'EOF'
+import sys, time
+time.sleep(2.5)
+commands = [
+    "echo \"[TINUX_SH] Running TASK-041 Nanosecond Clock, /dev/ptp0 & Futex suite...\"\n",
+    "/bin/otgx_clock_test\n",
+    "/bin/cat /proc/uptime\n",
+    "echo \"[TINUX_OTGX41_DONE] TASK-041 verification script completed!\"\n",
+    "exit 0\n"
+]
+for idx, cmd in enumerate(commands):
+    for ch in cmd:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(0.002)
+    time.sleep(4.5 if idx == 1 else 0.25)
+EOF
+            ;;
+        42)
+            "$PYTHON_BIN" - << 'EOF'
+import sys, time
+time.sleep(2.5)
+commands = [
+    "echo \"[TINUX_SH] Running TASK-042 Multi-NIC, veth, Virtual PHY & Bridge DUT suite...\"\n",
+    "/bin/otgx_phy_test\n",
+    "/bin/cat /proc/net/dev\n",
+    "/bin/cat /proc/tinux_phy\n",
+    "echo \"[TINUX_OTGX42_DONE] TASK-042 verification script completed!\"\n",
+    "exit 0\n"
+]
+for idx, cmd in enumerate(commands):
+    for ch in cmd:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(0.002)
+    time.sleep(4.5 if idx == 1 else 0.25)
+EOF
+            ;;
+        43)
+            "$PYTHON_BIN" - << 'EOF'
+import sys, time
+time.sleep(2.5)
+commands = [
+    "echo \"[TINUX_SH] Running TASK-043 AF_NETLINK, SIOCETHTOOL & Timestamping suite...\"\n",
+    "/bin/otgx_netctl_test\n",
+    "/bin/cat /proc/tinux_phy\n",
+    "echo \"[TINUX_OTGX43_DONE] TASK-043 verification script completed!\"\n",
+    "exit 0\n"
+]
+for idx, cmd in enumerate(commands):
+    for ch in cmd:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(0.002)
+    time.sleep(4.5 if idx == 1 else 0.25)
+EOF
+            ;;
+        44)
+            "$PYTHON_BIN" - << 'EOF'
+import sys, time
+time.sleep(2.5)
+commands = [
+    "echo \"[TINUX_SH] Running TASK-044 AF_PACKET TPACKET_V3/V2 & Tinux Raw-PHY ABI suite...\"\n",
+    "/bin/otgx_packet_test\n",
+    "/bin/cat /proc/tinux_phy\n",
+    "echo \"[TINUX_OTGX44_DONE] TASK-044 verification script completed!\"\n",
+    "exit 0\n"
+]
+for idx, cmd in enumerate(commands):
+    for ch in cmd:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(0.002)
+    time.sleep(5.0 if idx == 1 else 0.25)
+EOF
+            ;;
+        45|46)
+            "$PYTHON_BIN" - << 'EOF'
+import sys, time
+time.sleep(2.5)
+commands = [
+    "echo \"[TINUX_SH] Running TASK-045 AF_XDP Zero-Copy, SYS_BPF & Split-Path suite...\"\n",
+    "/bin/otgx_xdp_test\n",
+    "/bin/cat /proc/tinux_phy\n",
+    "echo \"[TINUX_OTGX45_DONE] TASK-045 verification script completed!\"\n",
+    "exit 0\n"
+]
+for idx, cmd in enumerate(commands):
+    for ch in cmd:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(0.002)
+    time.sleep(5.0 if idx == 1 else 0.25)
+EOF
+            ;;
     esac
 }
 if (( TASK_NUM >= 12 )); then
@@ -1387,6 +1504,58 @@ elif (( TASK_NUM == 39 )); then
         "\[TINUX_HAL39_DONE\]"; do
         if ! grep -qE "$marker" "$LOG_FILE"; then
             echo "[HARNESS] FAIL: Expected TASK-039 marker '$marker' not found in serial log."
+            exit 1
+        fi
+    done
+elif (( TASK_NUM == 41 )); then
+    for marker in \
+        "\[OTGX_041_S1\]" \
+        "\[OTGX_041_S2\]" \
+        "\[OTGX_041_S3\]" \
+        "\[OTGX_041\] ALL_TESTS_PASS" \
+        "\[TINUX_OTGX41_DONE\]"; do
+        if ! grep -qE "$marker" "$LOG_FILE"; then
+            echo "[HARNESS] FAIL: Expected TASK-041 marker '$marker' not found in serial log."
+            exit 1
+        fi
+    done
+elif (( TASK_NUM == 42 )); then
+    for marker in \
+        "\[OTGX_042_S1\]" \
+        "\[OTGX_042_S2\]" \
+        "\[OTGX_042\] ALL_TESTS_PASS" \
+        "\[TINUX_OTGX42_DONE\]"; do
+        if ! grep -qE "$marker" "$LOG_FILE"; then
+            echo "[HARNESS] FAIL: Expected TASK-042 marker '$marker' not found in serial log."
+            exit 1
+        fi
+    done
+elif (( TASK_NUM == 43 )); then
+    for marker in \
+        "\[OTGX_043_S1\]" \
+        "\[OTGX_043_S2\]" \
+        "\[OTGX_043\] ALL_TESTS_PASS" \
+        "\[TINUX_OTGX43_DONE\]"; do
+        if ! grep -qE "$marker" "$LOG_FILE"; then
+            echo "[HARNESS] FAIL: Expected TASK-043 marker '$marker' not found in serial log."
+            exit 1
+        fi
+    done
+elif (( TASK_NUM == 44 )); then
+    for marker in \
+        "\[OTGX_044\] ALL_TESTS_PASS" \
+        "\[TINUX_OTGX44_DONE\]"; do
+        if ! grep -qE "$marker" "$LOG_FILE"; then
+            echo "[HARNESS] FAIL: Expected TASK-044 marker '$marker' not found in serial log."
+            exit 1
+        fi
+    done
+elif (( TASK_NUM == 45 || TASK_NUM == 46 )); then
+    for marker in \
+        "\[OTGX_045\] ALL_TESTS_PASS" \
+        "\[TINUX_OTGX45_DONE\]"; do
+        if ! grep -qE "$marker" "$LOG_FILE"; then
+            echo "[HARNESS] FAIL: Expected ${TEST_CASE} marker '$marker' not found in serial log."
             exit 1
         fi
     done

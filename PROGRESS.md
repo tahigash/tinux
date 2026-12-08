@@ -66,3 +66,15 @@
 - [x] **TASK-038**: `docs/specs/SPEC_TASK_038.md` (Design Doc: `docs/architecture/PHASE2_ARCHITECTURE.md`): Hybrid Unmodified Linux/Alpine musl Workload Suite & Syscall Compatibility Matrix
 - [x] **TASK-039**: `docs/specs/SPEC_TASK_039.md` (Design Doc: `docs/architecture/HAL_AARCH64.md`, `docs/architecture/BOOT_FLOW.md`): Architecture HAL Extraction (`src/arch/hal.zig`)
 - [x] **TASK-040**: `docs/specs/SPEC_TASK_040.md` (Design Doc: `docs/architecture/HAL_AARCH64.md`): AArch64 QEMU `virt` Port (EL1 Boot, PL011 UART, GICv2, ARM Generic Timer, VirtIO-MMIO & `aarch64-linux-musl` Userland)
+
+## Phase 3 Milestone Checklist (TASK-041..TASK-047)
+
+> See [docs/ROADMAP_PHASE3.md](docs/ROADMAP_PHASE3.md), [docs/architecture/OTGX_PHY_NETDEV.md](docs/architecture/OTGX_PHY_NETDEV.md), and [docs/architecture/AF_PACKET_XDP_PHC.md](docs/architecture/AF_PACKET_XDP_PHC.md).
+
+- [x] **TASK-041**: `docs/specs/SPEC_TASK_041.md` (Design Doc: `docs/architecture/OTGX_PHY_NETDEV.md`): Calibrated RDTSC/CMOS Nanosecond `CLOCK_TAI` & `/dev/ptp0` PHC, Futex Timeouts/Bitsets & Static Musl/Tokio Runtime Scaling
+- [x] **TASK-042**: `docs/specs/SPEC_TASK_042.md` (Design Doc: `docs/architecture/OTGX_PHY_NETDEV.md`): Multi-NIC VirtIO-Net (`eth0..3`), `NetDev` Table, `veth0<->veth1`, IEEE 802.3 CRC-32, Virtual PHY (`400G/800G`, PAM4, FEC), L2 Bridge DUT & `/sys/class/net` + `/proc/tinux_phy`
+- [x] **TASK-043**: `docs/specs/SPEC_TASK_043.md` (Design Doc: `docs/architecture/OTGX_PHY_NETDEV.md`, `docs/architecture/AF_PACKET_XDP_PHC.md`): Heap-Backed Socket Scaling, `SOCKET_OPS.ioctl` (`SIOCGIF*`/`SIOCETHTOOL`/`SIOCSHWTSTAMP`), `AF_NETLINK` (`NETLINK_ROUTE`), `SO_TIMESTAMPING`/`SO_TXTIME`/`SO_NOFCS` & `cmsg` Ancillary Data
+- [x] **TASK-044**: `docs/specs/SPEC_TASK_044.md` (Design Doc: `docs/architecture/AF_PACKET_XDP_PHC.md`): `AF_PACKET` `SOCK_RAW` + `TPACKET_V3` RX / `TPACKET_V2` TX `mmap` Rings & Frozen Tinux Raw-PHY ABI (`0x7F00`..`0x7F11`)
+- [x] **TASK-045**: `docs/specs/SPEC_TASK_045.md` (Design Doc: `docs/architecture/AF_PACKET_XDP_PHC.md`): `AF_XDP` Zero-Copy (`UMEM`/4-Ring + 32B Headroom `TinuxPhyMeta`), `SYS_BPF` (`321`) Maps/XDP & `XDP_TINUX_ATTACH_NATIVE` (`0x7F20`) Split-Path Classifier
+- [x] **TASK-046**: `docs/specs/SPEC_TASK_046.md` (Design Doc: `docs/architecture/OTGX_PHY_NETDEV.md`, `docs/architecture/AF_PACKET_XDP_PHC.md`): Cross-Repo `otgx` Tinux Raw-PHY Integration (`tinux_phy.rs`, `AfXdpZeroCopy`, `HardwarePtp`, RFC 2889 `errored_frame_filtering` & BMWG Bad-FCS)
+- [x] **TASK-047**: `docs/specs/SPEC_TASK_047.md` (Design Doc: `docs/architecture/OTGX_PHY_NETDEV.md`, `docs/architecture/AF_PACKET_XDP_PHC.md`): Live Static `x86_64-musl` `otgxd` Execution Inside Tinux QEMU with Full OTG/BMWG/MCP/RFC2889/L1/HW-PTP E2E Verification

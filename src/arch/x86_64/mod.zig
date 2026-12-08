@@ -61,6 +61,26 @@ pub const cpu = struct {
         }
         return 0;
     }
+
+    pub fn saveFpuState(state: *align(16) [512]u8) void {
+        if (comptime builtin.os.tag == .freestanding) {
+            asm volatile ("fxsave64 (%[ptr])"
+                :
+                : [ptr] "r" (state),
+                : .{ .memory = true }
+            );
+        }
+    }
+
+    pub fn restoreFpuState(state: *align(16) const [512]u8) void {
+        if (comptime builtin.os.tag == .freestanding) {
+            asm volatile ("fxrstor64 (%[ptr])"
+                :
+                : [ptr] "r" (state),
+                : .{ .memory = true }
+            );
+        }
+    }
 };
 
 pub const irq = struct {
@@ -136,7 +156,8 @@ pub const irq = struct {
 
     pub inline fn pollInterruptDisabled() void {
         if (comptime builtin.os.tag == .freestanding) {
-            asm volatile ("sti; pause; cli" ::: .{ .memory = true });
+            // Execute `nop` after `sti` so the 1-instruction interrupt shadow ends before `cli`.
+            asm volatile ("sti; nop; pause; cli" ::: .{ .memory = true });
         }
     }
 
@@ -510,11 +531,35 @@ pub const entropy = struct {
 };
 
 pub const time = struct {
+    pub const CpuidResult = struct {
+        eax: u32 = 0,
+        ebx: u32 = 0,
+        ecx: u32 = 0,
+        edx: u32 = 0,
+    };
+
     pub inline fn readCycles() u64 {
         if (comptime builtin.os.tag == .freestanding) {
             return io.readTsc();
         }
         return 0;
+    }
+
+    pub fn cpuid(leaf: u32, subleaf: u32) CpuidResult {
+        if (comptime builtin.os.tag == .freestanding and builtin.cpu.arch == .x86_64) {
+            var eax: u32 = leaf;
+            var ebx: u32 = 0;
+            var ecx: u32 = subleaf;
+            var edx: u32 = 0;
+            asm volatile ("cpuid"
+                : [eax] "+{eax}" (eax),
+                  [ebx] "={ebx}" (ebx),
+                  [ecx] "+{ecx}" (ecx),
+                  [edx] "={edx}" (edx),
+            );
+            return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+        }
+        return .{};
     }
 };
 
