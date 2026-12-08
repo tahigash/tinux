@@ -277,7 +277,43 @@ noinline fn handleTimerfdSettime(fd: usize, raw_flags: u32, new_ptr: usize, old_
     if (old_ptr != 0 and !uaccess.validateUserWrite(old_ptr, @sizeOf(linux.LinuxItimerspec))) {
         return errno_mod.toReturn(.EFAULT);
     }
-    const old_spec = timerfd.setTime(cur_task.fd_table[fd].node_idx, timer.getTicks(), raw_flags, new_spec) catch |err| {
+    var eff_flags = raw_flags;
+    var eff_spec = new_spec;
+    if ((raw_flags & linux.TFD_TIMER_ABSTIME) != 0 and
+        (new_spec.it_value.tv_sec != 0 or new_spec.it_value.tv_nsec != 0))
+    {
+        if (new_spec.it_value.tv_sec < 0 or new_spec.it_value.tv_nsec < 0 or new_spec.it_value.tv_nsec >= 1_000_000_000) {
+            return errno_mod.toReturn(.EINVAL);
+        }
+        const tfd_clock = timerfd.getClockId(cur_task.fd_table[fd].node_idx) catch |err| {
+            return errno_mod.toReturn(err);
+        };
+        const now_clk_ns = readClockNs(tfd_clock) orelse return errno_mod.toReturn(.EINVAL);
+        const req_ns: u64 = (@as(u64, @intCast(new_spec.it_value.tv_sec)) *| clock.NS_PER_SEC) +|
+            @as(u64, @intCast(new_spec.it_value.tv_nsec));
+        const now_ticks = timer.getTicks();
+        const old_spec = if (req_ns <= now_clk_ns) blk: {
+            const elapsed_ticks = (now_clk_ns - req_ns) / (10 * clock.NS_PER_MS);
+            break :blk timerfd.setTimePastAbstime(cur_task.fd_table[fd].node_idx, now_ticks, elapsed_ticks, raw_flags, new_spec) catch |err| {
+                return errno_mod.toReturn(err);
+            };
+        } else blk: {
+            const rel_ns = req_ns - now_clk_ns;
+            eff_spec.it_value = .{
+                .tv_sec = @intCast(rel_ns / clock.NS_PER_SEC),
+                .tv_nsec = @intCast(rel_ns % clock.NS_PER_SEC),
+            };
+            eff_flags &= ~linux.TFD_TIMER_ABSTIME;
+            break :blk timerfd.setTime(cur_task.fd_table[fd].node_idx, now_ticks, eff_flags, eff_spec) catch |err| {
+                return errno_mod.toReturn(err);
+            };
+        };
+        if (old_ptr != 0) {
+            uaccess.writeStruct(linux.LinuxItimerspec, old_ptr, &old_spec) catch return errno_mod.toReturn(.EFAULT);
+        }
+        return 0;
+    }
+    const old_spec = timerfd.setTime(cur_task.fd_table[fd].node_idx, timer.getTicks(), eff_flags, eff_spec) catch |err| {
         return errno_mod.toReturn(err);
     };
     if (old_ptr != 0) {

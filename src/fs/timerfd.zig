@@ -73,21 +73,31 @@ pub const TimerFdState = struct {
 
         const target_tick: u64 = if (abstime) val_ticks_raw else (now_ticks +| val_ticks_raw);
         if (abstime and target_tick <= now_ticks) {
-            self.expirations = 1;
-            if (iv_ticks > 0) {
-                const elapsed = now_ticks - target_tick;
-                const extra = elapsed / iv_ticks;
-                self.expirations +|= extra;
-                const rem = elapsed % iv_ticks;
-                self.next_tick = now_ticks +| (iv_ticks - rem);
-                self.armed = true;
-            } else {
-                self.armed = false;
-                self.next_tick = 0;
-            }
+            return self.setPastAbstime(now_ticks, now_ticks - target_tick, iv_ticks, old);
         } else {
             self.armed = true;
             self.next_tick = target_tick;
+        }
+        return old;
+    }
+
+    pub fn setPastAbstime(
+        self: *TimerFdState,
+        now_ticks: u64,
+        elapsed_ticks: u64,
+        iv_ticks: u64,
+        old: linux_uapi.LinuxItimerspec,
+    ) linux_uapi.LinuxItimerspec {
+        self.expirations = 1;
+        if (iv_ticks > 0) {
+            const extra = elapsed_ticks / iv_ticks;
+            self.expirations +|= extra;
+            const rem = elapsed_ticks % iv_ticks;
+            self.next_tick = now_ticks +| (iv_ticks - rem);
+            self.armed = true;
+        } else {
+            self.armed = false;
+            self.next_tick = 0;
         }
         return old;
     }
@@ -217,6 +227,43 @@ pub fn setTime(
         task.wakeTimerfdWaiters(idx);
         task.wakePollAndEpollWaiters();
     }
+    return old;
+}
+
+pub fn getClockId(idx: usize) Errno!i32 {
+    const guard = timerfd_lock.acquire();
+    defer guard.release();
+    if (idx >= MAX_TIMERFDS or !timerfds[idx].in_use) {
+        return Errno.EBADF;
+    }
+    return timerfds[idx].state.clock_id;
+}
+
+pub fn setTimePastAbstime(
+    idx: usize,
+    now_ticks: u64,
+    elapsed_ticks: u64,
+    flags: u32,
+    new_spec: linux_uapi.LinuxItimerspec,
+) Errno!linux_uapi.LinuxItimerspec {
+    const allowed_flags = linux_uapi.TFD_TIMER_ABSTIME | linux_uapi.TFD_TIMER_CANCEL_ON_SET;
+    if ((flags & ~allowed_flags) != 0) {
+        return Errno.EINVAL;
+    }
+    const iv_ticks = try timespecToTicks(new_spec.it_interval);
+    const old: linux_uapi.LinuxItimerspec = blk: {
+        const guard = timerfd_lock.acquire();
+        defer guard.release();
+        if (idx >= MAX_TIMERFDS or !timerfds[idx].in_use) {
+            return Errno.EBADF;
+        }
+        const cur_old = timerfds[idx].state.getTime(now_ticks);
+        timerfds[idx].state.expirations = 0;
+        timerfds[idx].state.interval_ticks = iv_ticks;
+        break :blk timerfds[idx].state.setPastAbstime(now_ticks, elapsed_ticks, iv_ticks, cur_old);
+    };
+    task.wakeTimerfdWaiters(idx);
+    task.wakePollAndEpollWaiters();
     return old;
 }
 
